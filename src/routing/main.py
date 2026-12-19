@@ -7,6 +7,7 @@ import logging
 import uvicorn
 
 from routing.app import create_ops_app
+from routing.clients.downstream_http import HttpDLPClient, HttpFileClient, HttpMLClient
 from routing.clients.http_clients import HttpBackendClient
 from routing.clients.stubs import StubDLPClient, StubFileClient, StubLLMClient, StubMLClient
 from routing.config.settings import load_settings
@@ -49,11 +50,40 @@ def build_application():
         connect_timeout_seconds=settings.timeouts.connect,
         verify=settings.tls_ca_file or True,
     )
+    # File / ML / DLP: реальный HTTP-клиент, если адрес задан в env, иначе заглушка каркаса.
+    http_kwargs = {
+        "timeout_seconds": settings.timeouts.internal_http,
+        "connect_timeout_seconds": settings.timeouts.connect,
+        "verify": settings.tls_ca_file or True,
+    }
+    files = (
+        HttpFileClient(settings.file_base_url, settings.file_service_token, **http_kwargs)
+        if settings.file_base_url
+        else StubFileClient()
+    )
+    ml = (
+        HttpMLClient(
+            settings.ml_base_url,
+            settings.ml_service_token,
+            **{**http_kwargs, "timeout_seconds": max(settings.timeouts.rag, settings.timeouts.compression)},
+        )
+        if settings.ml_base_url
+        else StubMLClient()
+    )
+    dlp = (
+        HttpDLPClient(
+            settings.dlp_base_url,
+            settings.dlp_service_token,
+            **{**http_kwargs, "timeout_seconds": max(settings.timeouts.mask, settings.timeouts.restore)},
+        )
+        if settings.dlp_base_url
+        else StubDLPClient()
+    )
     orchestrator = GenerationOrchestrator(
         backend=backend,
-        files=StubFileClient(),
-        ml=StubMLClient(),
-        dlp=StubDLPClient(),
+        files=files,
+        ml=ml,
+        dlp=dlp,
         llm=StubLLMClient(),
         settings=settings,
         metrics=metrics,
