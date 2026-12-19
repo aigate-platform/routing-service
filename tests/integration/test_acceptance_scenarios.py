@@ -676,8 +676,12 @@ async def test_auto_tie_break_by_model_id_and_context_trimming_remask() -> None:
     assert out and out.result == "completed"
     # Tie-breaker picks model-a over model-z
     assert backend.requests[acc.request_id].actual_model_id == "model-a"
-    # DLP mask was invoked twice: initial full context + re-mask after dropping optional history!
-    assert dlp.mask_calls == 2
+    # Необязательная история сокращается под окно ДО DLP (routing.context.budget), поэтому Mask
+    # вызывается один раз — уже по итоговому тексту, без лишней проверки выброшенных фрагментов.
+    assert dlp.mask_calls == 1
+    sent = llm.calls[0].payload_bytes.decode("utf-8")
+    assert "Short mandatory question" in sent
+    assert sent.count("Optional long history context") < 4 * 20
 
 
 async def test_restore_incomplete_on_lost_map_and_http_backend_client_headers() -> None:
