@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=65.5.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "routing-service"
+version = "0.1.0"
+description = "C-03 Routing Service — orchestration, state machine, access checks, quota reserve, and Redis worker"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.115.12",
+    "uvicorn==0.34.0",
+    "pydantic==2.10.6",
+    "httpx==0.28.1",
+    "redis==5.2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.5",
+    "pytest-asyncio==0.25.3",
+    "PyYAML==6.0.2",
+    "jsonschema==4.23.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src"]
