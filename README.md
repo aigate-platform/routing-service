@@ -5,6 +5,7 @@
 - **Каркас Routing Worker**: операционный FastAPI (`/health/live`, `/health/ready`, `/metrics` без публичных бизнес-ручек), Redis Streams транспорт (`jobs:generation`, `routing-workers`, `ack_delete.lua`), PII-безопасные JSON-логи, интерфейсы и заглушки для Backend, File, ML, DLP и LLM.
 - **Машина состояний запроса**: `queued → preparing (extracting, retrieving, compressing, masking, checking_quota) → generating → restoring → completed | failed`, терминальные состояния без автоповторов и восстановления потерянных задач.
 - **Оркестратор полного цикла**: контекст, обязательные вложения, скиллы, необязательный RAG, сжатие, fail-closed DLP Mask, выбор модели (manual/auto), резерв квоты по периодам принятия (`accepted_at`), повторная проверка прав/источников, одноразовый Dispatch, вызов LLM, обязательный Restore (`RESTORE_INCOMPLETE`), финализация через Backend.
+- **Контекст, клиенты File/ML/DLP, Mask/Restore** (зона Марии): [`docs/CONTEXT_FILE_ML_DLP.md`](docs/CONTEXT_FILE_ML_DLP.md), [`src/routing/context/`](src/routing/context/), [`src/routing/clients/downstream_http.py`](src/routing/clients/downstream_http.py).
 - **Референсные моки, демо и приёмочные тесты**: [`src/routing/mocks/`](src/routing/mocks/), [`demo/run_demo.py`](demo/run_demo.py), [`tests/`](tests/).
 
 ## Быстрый старт
@@ -38,6 +39,12 @@ src/routing/
     interfaces.py                   — единые Protocol-интерфейсы (Backend, File, ML, DLP, LLM)
     stubs.py                        — заглушки для каркаса
     http_clients.py                 — HTTPX-клиент Backend без retry/redirect
+    downstream_http.py              — HTTPX-клиенты File, ML, DLP без retry/redirect
+  context/
+    assembler.py                    — сборка контекста: роли, порядок, авторство, дедупликация
+    budget.py                       — бюджет окна (интерфейс оценки токенов для Ильи)
+    compression.py                  — что можно отдавать в сжатие (только необязательное)
+    fragments.py                    — ContextFragment / FragmentKind
   worker/
     payload.py                      — строгая валидация Redis Q1 payload (<=4096B, без дублей ключей)
     redis_transport.py              — Redis Streams (XREADGROUP >, XINFO GROUPS, ack_delete.lua) + InMemory

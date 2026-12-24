@@ -1,5 +1,6 @@
 """Downstream client protocols, errors, stubs, and HTTPX adapters."""
 
+from routing.clients.downstream_http import HttpDLPClient, HttpFileClient, HttpMLClient
 from routing.clients.interfaces import (
     BackendClientProtocol,
     ClientError,
@@ -27,6 +28,9 @@ __all__ = [
     "DLPClientProtocol",
     "FileClientProtocol",
     "FileTextPollResult",
+    "HttpDLPClient",
+    "HttpFileClient",
+    "HttpMLClient",
     "LLMClientProtocol",
     "MLClientProtocol",
     "StubBackendClient",

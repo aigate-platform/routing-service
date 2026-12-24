@@ -16,7 +16,6 @@ import hashlib
 import json
 import logging
 import uuid
-from dataclasses import dataclass
 from datetime import timezone
 from typing import Any
 
@@ -31,6 +30,14 @@ from routing.clients.interfaces import (
     MLClientProtocol,
 )
 from routing.config.settings import RoutingSettings
+from routing.context import (
+    ContextFragment,
+    assemble_context,
+    budget_model,
+    fit_to_budget,
+    merge_compressed,
+    select_compressible,
+)
 from routing.contracts.dto import (
     AccessAction,
     AccessCheckRequest,
@@ -103,13 +110,8 @@ CAVEMAN_INSTRUCTIONS: dict[CavemanMode, str] = {
 }
 
 
-@dataclass(slots=True)
-class _ContextItem:
-    fragment_id: str
-    role: str  # "system" | "user" | "assistant"
-    text: str
-    mandatory: bool
-    source: SourceRefDTO | None = None
+# Фрагмент контекста живёт в routing.context (зона Марии); имя _ContextItem сохранено для совместимости.
+_ContextItem = ContextFragment
 
 
 class GenerationOrchestrator:
@@ -290,6 +292,9 @@ class GenerationOrchestrator:
             if ctx.compression.enabled and items:
                 await self._advance_stage(sm, RequestStage.COMPRESSING, execution_id, trace_id, warnings)
                 items = await self._compress_optional(ctx, items, execution_id, trace_id, warnings)
+
+            # 8a. Бюджет окна до Mask: сокращаем только необязательное (routing.context.budget)
+            items = self._fit_context_budget(ctx, items)
 
             # 9. Mandatory DLP Mask (D01) + candidate selection + quota reserve (B15)
             (
@@ -769,83 +774,27 @@ class GenerationOrchestrator:
         mandatory_files: list[SourceTextDTO],
         rag_fragments: list[RagFragmentDTO],
     ) -> list[_ContextItem]:
-        items: list[_ContextItem] = []
-
-        # 1. System prompt (+ Caveman brevity instruction BEFORE Mask)
-        system_parts = [ctx.system_prompt] if ctx.system_prompt else []
-        caveman_text = CAVEMAN_INSTRUCTIONS.get(ctx.caveman_mode, "")
-        if caveman_text:
-            system_parts.append(caveman_text)
-        if system_parts:
-            items.append(
-                _ContextItem(
-                    fragment_id="sys-0",
-                    role="system",
-                    text="\n\n".join(system_parts),
-                    mandatory=True,
-                )
-            )
-
-        # 2. Selected skills in exact order (mandatory, lower priority than system prompt)
-        for idx, (skill_id, skill_text) in enumerate(skills_texts):
-            items.append(
-                _ContextItem(
-                    fragment_id=f"skill-{idx}-{skill_id}",
-                    role="system",
-                    text=f"[Skill {skill_id}]\n{skill_text}",
-                    mandatory=True,
-                )
-            )
-
-        # 3. Direct recent history (optional under tight context window, preserves roles & authorship)
-        for idx, msg in enumerate(recent_history):
-            author_prefix = f"[{msg.author_label}] " if msg.author_label and msg.role == "user" else ""
-            items.append(
-                _ContextItem(
-                    fragment_id=f"hist-{idx}-{msg.id}",
-                    role=msg.role,
-                    text=f"{author_prefix}{msg.text}",
-                    mandatory=False,
-                    source=msg.source,
-                )
-            )
-
-        # 4. Mandatory attachments (reference material, never silently truncated)
-        for idx, file_doc in enumerate(mandatory_files):
-            joined = "\n".join(seg.text for seg in file_doc.segments)
-            items.append(
-                _ContextItem(
-                    fragment_id=f"file-{idx}-{file_doc.source.source_id}",
-                    role="user",
-                    text=f"[Attachment {file_doc.source.source_id}]\n{joined}",
-                    mandatory=True,
-                    source=file_doc.source,
-                )
-            )
-
-        # 5. Optional RAG fragments (reference material)
-        for idx, rag in enumerate(rag_fragments):
-            items.append(
-                _ContextItem(
-                    fragment_id=f"rag-{idx}-{rag.id}",
-                    role="user",
-                    text=f"[Reference {rag.source.source_id}]\n{rag.text}",
-                    mandatory=False,
-                    source=rag.source,
-                )
-            )
-
-        # 6. Current user question (mandatory)
-        items.append(
-            _ContextItem(
-                fragment_id=f"q-{ctx.question.id}",
-                role="user",
-                text=ctx.question.text,
-                mandatory=True,
-                source=ctx.question.source,
-            )
+        """Сборка контекста (R02): см. routing.context.assembler."""
+        return assemble_context(
+            system_prompt=ctx.system_prompt,
+            caveman_instruction=CAVEMAN_INSTRUCTIONS.get(ctx.caveman_mode, ""),
+            skills=skills_texts,
+            recent_history=recent_history,
+            mandatory_files=mandatory_files,
+            rag_fragments=rag_fragments,
+            question=ctx.question,
         )
-        return items
+
+    def _fit_context_budget(self, ctx: RequestContextDTO, items: list[_ContextItem]) -> list[_ContextItem]:
+        """Сократить необязательное (RAG, затем старую историю) под окно ДО DLP Mask.
+
+        Mask после этого проверяет уже итоговый текст; повторная оценка после Mask остаётся
+        в _mask_select_and_reserve. Обязательное не помещается — CONTEXT_TOO_LARGE с причиной.
+        """
+        model = budget_model(ctx.models, ctx.model_selection)
+        if model is None:
+            return items
+        return fit_to_budget(items, model).fragments
 
     async def _compress_optional(
         self,
@@ -855,7 +804,11 @@ class GenerationOrchestrator:
         trace_id: str,
         warnings: list[WarningDTO],
     ) -> list[_ContextItem]:
-        fragments = [FragmentDTO(id=it.fragment_id, text=it.text) for it in items]
+        # В M02 уходят только необязательные фрагменты (история, RAG): обязательное не меняем молча.
+        compressible = select_compressible(items)
+        if not compressible:
+            return items
+        fragments = [FragmentDTO(id=it.fragment_id, text=it.text) for it in compressible]
         try:
             resp = await self._ml.compress(
                 CompressRequest(fragments=fragments, config=ctx.compression),
@@ -872,9 +825,7 @@ class GenerationOrchestrator:
             )
             return items
 
-        expected_ids = [it.fragment_id for it in items]
-        actual_ids = [f.id for f in resp.fragments]
-        if actual_ids != expected_ids:
+        if [f.id for f in resp.fragments] != [f.id for f in fragments]:
             warnings.append(
                 make_warning(
                     RoutingWarningCode.COMPRESSION_SKIPPED,
@@ -883,16 +834,7 @@ class GenerationOrchestrator:
             )
             return items
 
-        return [
-            _ContextItem(
-                fragment_id=it.fragment_id,
-                role=it.role,
-                text=comp.text,
-                mandatory=it.mandatory,
-                source=it.source,
-            )
-            for it, comp in zip(items, resp.fragments)
-        ]
+        return merge_compressed(items, {f.id: f.text for f in resp.fragments})
 
     async def _run_dlp_mask(
         self,
