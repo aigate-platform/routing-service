@@ -1,30 +1,34 @@
-"""Точки расширения сжатия (LLMLingua-2 через ML M02 и Caveman) — заглушки первой недели.
+"""Сжатие M02 (LLMLingua-2) и инструкция Caveman — правила на стороне Routing.
 
-На первой неделе реального сжатия нет: ML-сервис может вернуть фрагменты как есть,
-Caveman — только короткая инструкция в системном промпте (см. orchestrator.CAVEMAN_INSTRUCTIONS).
-Здесь зафиксировано, ЧТО разрешено сжимать: только необязательные фрагменты (история, RAG).
-Обязательные (system, skills, вложения, вопрос) в M02 не отправляются — их нельзя менять молча.
+По контракту M02 сжимать можно текст всех ролей, включая системный промпт и текущий вопрос.
+В ML уходит только само содержимое (`ContextFragment.body`). Служебные метки (`[Skill …]`,
+`[Attachment …]`, автор реплики), инструкция Caveman и `source`/`locator` не сжимаются.
+Исходные фрагменты не изменяются: результат — новые объекты.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Sequence
 
 from routing.context.fragments import ContextFragment
+from routing.contracts.dto import FragmentDTO
 
 
-def select_compressible(fragments: Sequence[ContextFragment]) -> list[ContextFragment]:
-    """Фрагменты, которые можно отдать в M02."""
-    return [f for f in fragments if f.trimmable and f.text.strip()]
+def build_compression_input(fragments: Sequence[ContextFragment]) -> list[FragmentDTO]:
+    """Содержимое, которое отправляется в M02 (пустые фрагменты пропускаются)."""
+    return [FragmentDTO(id=f.fragment_id, text=f.body) for f in fragments if f.body.strip()]
 
 
-def merge_compressed(
+def apply_compression(
     fragments: Sequence[ContextFragment],
-    compressed_text_by_id: Mapping[str, str],
-) -> list[ContextFragment]:
-    """Подставить сжатые тексты по ID, сохранив порядок, роли и происхождение."""
-    return [
-        replace(f, text=compressed_text_by_id[f.fragment_id]) if f.fragment_id in compressed_text_by_id else f
-        for f in fragments
-    ]
+    sent: Sequence[FragmentDTO],
+    received: Sequence[FragmentDTO],
+) -> list[ContextFragment] | None:
+    """Подставить сжатые тексты. None — ответ M02 нарушает контракт, нужен исходный контекст.
+
+    Нарушение: другое число, порядок или ID фрагментов либо непустой текст, ставший пустым.
+    """
+    if [f.id for f in received] != [f.id for f in sent] or any(not f.text.strip() for f in received):
+        return None
+    by_id = {f.id: f.text for f in received}
+    return [f.with_body(by_id[f.fragment_id]) if f.fragment_id in by_id else f for f in fragments]

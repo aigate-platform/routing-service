@@ -7,9 +7,9 @@ import logging
 import uvicorn
 
 from routing.app import create_ops_app
-from routing.clients.downstream_http import HttpDLPClient, HttpFileClient, HttpMLClient
+from routing.clients.factory import build_dlp_client, build_file_client, build_ml_client
 from routing.clients.http_clients import HttpBackendClient
-from routing.clients.stubs import StubDLPClient, StubFileClient, StubLLMClient, StubMLClient
+from routing.clients.stubs import StubLLMClient
 from routing.config.settings import load_settings
 from routing.observability.logging import configure_logging, log_event
 from routing.observability.metrics import MetricsRegistry
@@ -50,40 +50,13 @@ def build_application():
         connect_timeout_seconds=settings.timeouts.connect,
         verify=settings.tls_ca_file or True,
     )
-    # File / ML / DLP: реальный HTTP-клиент, если адрес задан в env, иначе заглушка каркаса.
-    http_kwargs = {
-        "timeout_seconds": settings.timeouts.internal_http,
-        "connect_timeout_seconds": settings.timeouts.connect,
-        "verify": settings.tls_ca_file or True,
-    }
-    files = (
-        HttpFileClient(settings.file_base_url, settings.file_service_token, **http_kwargs)
-        if settings.file_base_url
-        else StubFileClient()
-    )
-    ml = (
-        HttpMLClient(
-            settings.ml_base_url,
-            settings.ml_service_token,
-            **{**http_kwargs, "timeout_seconds": max(settings.timeouts.rag, settings.timeouts.compression)},
-        )
-        if settings.ml_base_url
-        else StubMLClient()
-    )
-    dlp = (
-        HttpDLPClient(
-            settings.dlp_base_url,
-            settings.dlp_service_token,
-            **{**http_kwargs, "timeout_seconds": max(settings.timeouts.mask, settings.timeouts.restore)},
-        )
-        if settings.dlp_base_url
-        else StubDLPClient()
-    )
+    if settings.dlp_mode == "interop":
+        log_event(logger, logging.WARNING, "dlp_interop_demo_mode_enabled")
     orchestrator = GenerationOrchestrator(
         backend=backend,
-        files=files,
-        ml=ml,
-        dlp=dlp,
+        files=build_file_client(settings),
+        ml=build_ml_client(settings),
+        dlp=build_dlp_client(settings),
         llm=StubLLMClient(),
         settings=settings,
         metrics=metrics,

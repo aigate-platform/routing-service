@@ -13,12 +13,14 @@ from routing.mocks.downstream_mocks import (
     MockLLMProvider,
     MockMLService,
 )
+from routing.mocks.interop_mock import MockInteropPeer
 
 __all__ = [
     "ChatRecord",
     "MockBackendService",
     "MockDLPService",
     "MockFileService",
+    "MockInteropPeer",
     "MockLLMProvider",
     "MockMLService",
     "QuotaBucketState",

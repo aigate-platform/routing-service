@@ -9,14 +9,17 @@ import pytest
 from routing.context import (
     ContextFragment,
     FragmentKind,
+    apply_compression,
     assemble_context,
     budget_model,
+    build_compression_input,
+    filter_rag_fragments,
     fit_to_budget,
-    merge_compressed,
-    select_compressible,
+    rag_token_budget,
 )
 from routing.contracts.dto import (
     DeploymentType,
+    FragmentDTO,
     GenerationParametersDTO,
     HistoryMessageDTO,
     ModelDTO,
@@ -258,15 +261,89 @@ def test_budget_model_manual_and_auto() -> None:
     assert budget_model([small, big, off], "auto") is big
 
 
-# --- сжатие: только необязательное -------------------------------------------------------------
+# --- сжатие: все текстовые роли, без служебных меток ---------------------------------------------
 
 
-def test_only_optional_fragments_are_compressible_and_merge_keeps_order() -> None:
-    items = _items_for_budget()
-    comp = select_compressible(items)
-    assert comp and all(not c.mandatory for c in comp)
-    assert {c.kind for c in comp} == {FragmentKind.HISTORY, FragmentKind.RAG}
-    merged = merge_compressed(items, {comp[0].fragment_id: "сжато"})
-    assert [m.fragment_id for m in merged] == [i.fragment_id for i in items]
-    assert next(m for m in merged if m.fragment_id == comp[0].fragment_id).text == "сжато"
-    assert [m.text for m in merged if m.mandatory] == [i.text for i in items if i.mandatory]
+def _items_for_compression() -> list[ContextFragment]:
+    return assemble_context(
+        system_prompt="Системный промпт",
+        caveman_instruction="Отвечай кратко.",
+        skills=[("s-1", "Текст скилла")],
+        recent_history=[_msg("h-1", "Реплика", author="Анна")],
+        mandatory_files=[_file("f-1", "Текст файла")],
+        rag_fragments=[_rag("r-1", "kb-1", "Справка")],
+        question=QUESTION,
+    )
+
+
+def test_compression_input_covers_all_roles_without_labels_and_caveman() -> None:
+    items = _items_for_compression()
+    sent = build_compression_input(items)
+    assert [f.id for f in sent] == [i.fragment_id for i in items]
+    assert [f.text for f in sent] == [
+        "Системный промпт", "Текст скилла", "Реплика", "Текст файла", "Справка", "Что в договоре?",
+    ]
+
+
+def test_compression_keeps_labels_metadata_and_originals() -> None:
+    items = _items_for_compression()
+    before = [i.text for i in items]
+    sent = build_compression_input(items)
+    result = apply_compression(items, sent, [FragmentDTO(id=f.id, text="сжато") for f in sent])
+    assert result is not None
+    assert [i.text for i in items] == before  # оригиналы не изменены
+    assert [r.text for r in result] == [
+        "сжато\n\nОтвечай кратко.", "[Skill s-1]\nсжато", "[Анна] сжато",
+        "[Attachment f-1]\nсжато", "[Reference kb-1]\nсжато", "сжато",
+    ]
+    assert [(r.fragment_id, r.role, r.source, r.mandatory) for r in result] == [
+        (i.fragment_id, i.role, i.source, i.mandatory) for i in items
+    ]
+
+
+def test_invalid_compression_result_is_rejected() -> None:
+    items = _items_for_compression()
+    sent = build_compression_input(items)
+    assert apply_compression(items, sent, sent[:-1]) is None
+    assert apply_compression(items, sent, list(reversed(sent))) is None
+    assert apply_compression(items, sent, [FragmentDTO(id=f.id, text=" ") for f in sent]) is None
+
+
+def test_caveman_without_system_prompt() -> None:
+    items = assemble_context(system_prompt="", caveman_instruction="Кратко.", question=QUESTION)
+    assert (items[0].text, items[0].body) == ("Кратко.", "")
+
+
+# --- RAG: бюджет, права, количество --------------------------------------------------------------
+
+
+def test_rag_budget_is_remaining_window_limited_by_cap() -> None:
+    items = _items_for_compression()
+    assert rag_token_budget(items, _model(max_input=100_000), cap=2048) == 2048
+    used = fit_to_budget(items, _model(max_input=100_000)).estimated_input_tokens
+    assert rag_token_budget(items, _model(max_input=used + 50), cap=2048) == 50
+    assert rag_token_budget(items, _model(max_input=10), cap=2048) == 0
+
+
+def _rag_from(frag_id: str, kind: SourceKind = SourceKind.MESSAGE, **owner: str) -> RagFragmentDTO:
+    return RagFragmentDTO(id=frag_id, text=frag_id, source=SourceRefDTO(kind=kind, source_id=frag_id, version="v1", **owner))
+
+
+def test_rag_from_foreign_chats_and_projects_is_dropped() -> None:
+    found = [
+        _rag_from("own", chat_id="chat-1"),
+        _rag_from("foreign-chat", chat_id="chat-2"),
+        _rag_from("project-chat", chat_id="chat-3", project_id="p-1"),
+        _rag_from("foreign-project", chat_id="chat-4", project_id="p-2"),
+        _rag_from("knowledge", kind=SourceKind.FILE),
+    ]
+
+    def ids(scope: ScopeDTO, **kw) -> list[str]:  # type: ignore[no-untyped-def]
+        opts = {"exclude_source_ids": set(), "max_fragments": 10, **kw}
+        return [f.id for f in filter_rag_fragments(found, scope=scope, chat_id="chat-1", **opts)]
+
+    project = ScopeDTO(kind=ScopeKind.PROJECT, chat_id="chat-1", project_id="p-1")
+    assert ids(SCOPE) == ["own", "knowledge"]
+    assert ids(project) == ["own", "project-chat", "knowledge"]
+    assert ids(SCOPE, max_fragments=1) == ["own"]
+    assert ids(SCOPE, exclude_source_ids={"own"}) == ["knowledge"]

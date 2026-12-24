@@ -55,15 +55,16 @@ def assemble_context(
     seen_texts: set[str] = set()  # для дедупликации справочных данных по содержимому
 
     # 1. Системный промпт (+ Caveman ДО Mask, чтобы инструкция тоже прошла DLP)
-    system_parts = [p for p in (system_prompt, caveman_instruction) if p]
-    if system_parts:
+    if system_prompt or caveman_instruction:
+        suffix = f"\n\n{caveman_instruction}" if system_prompt and caveman_instruction else caveman_instruction
         items.append(
             ContextFragment(
                 fragment_id="sys-0",
                 role="system",
-                text="\n\n".join(system_parts),
+                text=f"{system_prompt}{suffix}",
                 mandatory=True,
                 kind=FragmentKind.SYSTEM,
+                suffix=suffix,
             )
         )
 
@@ -74,13 +75,15 @@ def assemble_context(
         if skill_id in seen_skills:
             continue
         seen_skills.add(skill_id)
+        prefix = f"[Skill {skill_id}]\n"
         items.append(
             ContextFragment(
                 fragment_id=f"skill-{idx}-{skill_id}",
                 role="user",
-                text=f"[Skill {skill_id}]\n{skill_text}",
+                text=f"{prefix}{skill_text}",
                 mandatory=True,
                 kind=FragmentKind.SKILL,
+                prefix=prefix,
             )
         )
 
@@ -102,6 +105,7 @@ def assemble_context(
                 mandatory=False,
                 source=msg.source,
                 kind=FragmentKind.HISTORY,
+                prefix=prefix,
             )
         )
 
@@ -115,14 +119,16 @@ def assemble_context(
             _ensure_text(seg.text)
         joined = "\n".join(seg.text for seg in file_doc.segments)
         seen_texts.add(_norm(joined))
+        prefix = f"[Attachment {src_id}]\n"
         items.append(
             ContextFragment(
                 fragment_id=f"file-{idx}-{src_id}",
                 role="user",
-                text=f"[Attachment {src_id}]\n{joined}",
+                text=f"{prefix}{joined}",
                 mandatory=True,
                 source=file_doc.source,
                 kind=FragmentKind.ATTACHMENT,
+                prefix=prefix,
             )
         )
 
@@ -135,14 +141,16 @@ def assemble_context(
             continue
         seen_rag.add(key)
         seen_texts.add(text_key)
+        prefix = f"[Reference {rag.source.source_id}]\n"
         items.append(
             ContextFragment(
                 fragment_id=f"rag-{idx}-{rag.id}",
                 role="user",
-                text=f"[Reference {rag.source.source_id}]\n{rag.text}",
+                text=f"{prefix}{rag.text}",
                 mandatory=False,
                 source=rag.source,
                 kind=FragmentKind.RAG,
+                prefix=prefix,
             )
         )
 

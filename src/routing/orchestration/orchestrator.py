@@ -32,11 +32,13 @@ from routing.clients.interfaces import (
 from routing.config.settings import RoutingSettings
 from routing.context import (
     ContextFragment,
+    apply_compression,
     assemble_context,
     budget_model,
+    build_compression_input,
+    filter_rag_fragments,
     fit_to_budget,
-    merge_compressed,
-    select_compressible,
+    rag_token_budget,
 )
 from routing.contracts.dto import (
     AccessAction,
@@ -277,7 +279,11 @@ class GenerationOrchestrator:
             recent_history = self._select_recent_history(ctx.history)
             rag_fragments: list[RagFragmentDTO] = []
             await self._advance_stage(sm, RequestStage.RETRIEVING, execution_id, trace_id, warnings)
-            rag_fragments = await self._search_rag_optional(ctx, recent_history, execution_id, trace_id, warnings)
+            rag_max_tokens = self._rag_max_tokens(ctx, skills_texts, recent_history, mandatory_files)
+            if rag_max_tokens > 0:
+                rag_fragments = await self._search_rag_optional(
+                    ctx, recent_history, execution_id, trace_id, warnings, max_tokens=rag_max_tokens
+                )
 
             # 7. Assemble ordered context items (preserving roles, provenance, priority)
             items = self._build_context_items(
@@ -659,6 +665,8 @@ class GenerationOrchestrator:
                     raise OrchestrationError(RoutingErrorCode.ATTACHMENT_NOT_READY) from exc
 
                 if poll.ready and poll.source_text is not None:
+                    if poll.source_text.source.source_id != file_id:
+                        raise OrchestrationError(RoutingErrorCode.ATTACHMENT_FAILED)
                     results.append(poll.source_text)
                     break
 
@@ -711,6 +719,8 @@ class GenerationOrchestrator:
         execution_id: str,
         trace_id: str,
         warnings: list[WarningDTO],
+        *,
+        max_tokens: int,
     ) -> list[RagFragmentDTO]:
         exclude_ids: list[str] = []
         seen: set[str] = set()
@@ -729,7 +739,7 @@ class GenerationOrchestrator:
                     query=ctx.question.text,
                     scope=ctx.scope,
                     max_fragments=self._settings.rag_max_fragments,
-                    max_tokens=2048,
+                    max_tokens=max_tokens,
                     exclude_source_ids=exclude_ids or None,
                 ),
                 request_id=ctx.request_id,
@@ -753,17 +763,34 @@ class GenerationOrchestrator:
             )
             return []
 
-        deduped: list[RagFragmentDTO] = []
-        seen_keys: set[tuple[str, str, str, str]] = set()
-        for frag in resp.fragments:
-            if frag.source.source_id in seen:
-                continue
-            key = (frag.source.kind.value, frag.source.source_id, frag.source.version, frag.id)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            deduped.append(frag)
-        return deduped
+        return filter_rag_fragments(
+            resp.fragments,
+            scope=ctx.scope,
+            chat_id=ctx.chat_id,
+            exclude_source_ids=seen,
+            max_fragments=self._settings.rag_max_fragments,
+        )
+
+    def _rag_max_tokens(
+        self,
+        ctx: RequestContextDTO,
+        skills_texts: list[tuple[str, str]],
+        recent_history: list[HistoryMessageDTO],
+        mandatory_files: list[SourceTextDTO],
+    ) -> int:
+        """Бюджет M01: остаток окна после обязательного и истории, не больше настройки."""
+        cap = self._settings.rag_max_tokens
+        model = budget_model(ctx.models, ctx.model_selection)
+        if model is None:
+            return cap
+        base = self._build_context_items(
+            ctx=ctx,
+            skills_texts=skills_texts,
+            recent_history=recent_history,
+            mandatory_files=mandatory_files,
+            rag_fragments=[],
+        )
+        return rag_token_budget(base, model, cap=cap)
 
     def _build_context_items(
         self,
@@ -804,11 +831,10 @@ class GenerationOrchestrator:
         trace_id: str,
         warnings: list[WarningDTO],
     ) -> list[_ContextItem]:
-        # В M02 уходят только необязательные фрагменты (история, RAG): обязательное не меняем молча.
-        compressible = select_compressible(items)
-        if not compressible:
+        # M02 сжимает текст всех ролей; служебные метки и Caveman остаются как есть.
+        fragments = build_compression_input(items)
+        if not fragments:
             return items
-        fragments = [FragmentDTO(id=it.fragment_id, text=it.text) for it in compressible]
         try:
             resp = await self._ml.compress(
                 CompressRequest(fragments=fragments, config=ctx.compression),
@@ -825,16 +851,16 @@ class GenerationOrchestrator:
             )
             return items
 
-        if [f.id for f in resp.fragments] != [f.id for f in fragments]:
+        compressed = apply_compression(items, fragments, resp.fragments)
+        if compressed is None:
             warnings.append(
                 make_warning(
                     RoutingWarningCode.COMPRESSION_SKIPPED,
-                    "Compression returned mismatched fragment IDs; keeping original fragments.",
+                    "Compression returned an invalid result; keeping original fragments.",
                 )
             )
             return items
-
-        return merge_compressed(items, {f.id: f.text for f in resp.fragments})
+        return compressed
 
     async def _run_dlp_mask(
         self,
@@ -1086,14 +1112,10 @@ class GenerationOrchestrator:
 
     @staticmethod
     def _collect_included_sources(items: list[_ContextItem]) -> list[SourceRefDTO]:
+        """Источники включённых фрагментов; разные места одного источника сохраняются отдельно."""
         sources: list[SourceRefDTO] = []
-        seen: set[tuple[str, str, str]] = set()
         for it in items:
-            if it.source is None:
-                continue
-            key = (it.source.kind.value, it.source.source_id, it.source.version)
-            if key not in seen:
-                seen.add(key)
+            if it.source is not None and it.source not in sources:
                 sources.append(it.source)
         return sources
 
@@ -1104,9 +1126,11 @@ class GenerationOrchestrator:
         execution_id: str,
         trace_id: str,
     ) -> None:
+        checked_versions: set[tuple[str, str]] = set()
         for src in sources:
-            if src.kind != SourceKind.FILE:
+            if src.kind != SourceKind.FILE or (src.source_id, src.version) in checked_versions:
                 continue
+            checked_versions.add((src.source_id, src.version))
             try:
                 checked = await self._files.read_source_file(
                     ReadSourceRequest(

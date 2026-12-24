@@ -113,3 +113,18 @@ def budget_model(models: Sequence[ModelDTO], model_selection: str) -> ModelDTO |
         return next((m for m in models if m.model_id == model_selection), None)
     usable = [m for m in models if m.enabled and m.available]
     return max(usable, key=lambda m: (input_limit(m), m.model_id), default=None)
+
+
+def rag_token_budget(
+    fragments: Sequence[ContextFragment],
+    model: ModelDTO,
+    *,
+    cap: int,
+    estimator: TokenEstimatorProtocol | None = None,
+) -> int:
+    """Сколько токенов осталось для RAG (`max_tokens` в M01) после обязательного и истории.
+
+    0 — места нет, поиск можно не запускать. Оценка предварительная: окно проверяется после DLP.
+    """
+    used = (estimator or LocalTokenEstimator()).estimate_input_tokens(fragments, model)
+    return max(0, min(cap, input_limit(model) - used))

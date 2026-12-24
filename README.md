@@ -40,10 +40,13 @@ src/routing/
     stubs.py                        — заглушки для каркаса
     http_clients.py                 — HTTPX-клиент Backend без retry/redirect
     downstream_http.py              — HTTPX-клиенты File, ML, DLP без retry/redirect
+    factory.py                      — выбор реализаций File, ML, DLP по конфигурации
+  interop/client.py                 — клиент чужого DLP (Interop v1.0, демонстрационный режим)
   context/
     assembler.py                    — сборка контекста: роли, порядок, авторство, дедупликация
     budget.py                       — бюджет окна (интерфейс оценки токенов для Ильи)
-    compression.py                  — что можно отдавать в сжатие (только необязательное)
+    compression.py                  — вход и результат сжатия M02 (все текстовые роли)
+    rag.py                          — права, дубликаты и количество фрагментов RAG
     fragments.py                    — ContextFragment / FragmentKind
   worker/
     payload.py                      — строгая валидация Redis Q1 payload (<=4096B, без дублей ключей)
@@ -61,6 +64,7 @@ src/routing/
   app.py                            — операционный FastAPI (/health/live, /health/ready, /metrics)
   main.py                           — точка запуска сервиса и воркера
 demo/run_demo.py                    — демонстрационный прогон всех 7 сценариев на моках
+demo/run_demo_week2.py              — демо второй недели: контекст, сжатие, Mask/Restore, Interop
 tests/
   contract/test_dto_contracts.py    — проверка DTO по официальным OpenAPI YAML и common-dto-cases.json
   unit/test_state_machine.py        — тесты переходов машины состояний и дедлайнов

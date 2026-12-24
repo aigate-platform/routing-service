@@ -28,6 +28,7 @@ class RoutingErrorCode(StrEnum):
     DLP_UNAVAILABLE = "DLP_UNAVAILABLE"
     DLP_INCOMPLETE_RESULT = "DLP_INCOMPLETE_RESULT"
     DLP_TTL_INSUFFICIENT = "DLP_TTL_INSUFFICIENT"
+    DLP_BLOCKED = "DLP_BLOCKED"  # только режим Interop: чужой DLP вернул verdict=block
     NO_ELIGIBLE_MODEL = "NO_ELIGIBLE_MODEL"
     MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE"
     QUOTA_EXCEEDED = "QUOTA_EXCEEDED"
@@ -62,6 +63,7 @@ SAFE_ERROR_MESSAGES: dict[RoutingErrorCode, str] = {
     RoutingErrorCode.DLP_UNAVAILABLE: "DLP service is unavailable; request blocked fail-closed.",
     RoutingErrorCode.DLP_INCOMPLETE_RESULT: "DLP returned an incomplete or mismatched masking result.",
     RoutingErrorCode.DLP_TTL_INSUFFICIENT: "DLP masking TTL does not cover the request deadline.",
+    RoutingErrorCode.DLP_BLOCKED: "Request was blocked by the external DLP policy.",
     RoutingErrorCode.NO_ELIGIBLE_MODEL: "No eligible model satisfies availability, context window, and quota.",
     RoutingErrorCode.MODEL_UNAVAILABLE: "Selected model is disabled or unavailable.",
     RoutingErrorCode.QUOTA_EXCEEDED: "Personal token quota is insufficient for the requested model.",
@@ -138,7 +140,9 @@ def map_dlp_mask_error(exc: Exception) -> OrchestrationError:
     if isinstance(exc, OrchestrationError):
         return exc
     if isinstance(exc, ClientHttpError):
-        if exc.status_code in (400, 409, 422):
+        if exc.code == RoutingErrorCode.DLP_BLOCKED.value:
+            return OrchestrationError(RoutingErrorCode.DLP_BLOCKED)
+        if exc.status_code in (400, 409, 422) or exc.code in ("CONTRACT_VIOLATION", "DLP_INCOMPLETE_RESULT"):
             return OrchestrationError(RoutingErrorCode.DLP_INCOMPLETE_RESULT, details={"upstream_code": exc.code})
         return OrchestrationError(RoutingErrorCode.DLP_UNAVAILABLE, details={"upstream_status": exc.status_code})
     if isinstance(exc, ClientTransportError):

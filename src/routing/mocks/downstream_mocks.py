@@ -19,6 +19,7 @@ from routing.clients.interfaces import (
     MLClientProtocol,
 )
 from routing.contracts.dto import (
+    CompressionMode,
     CompressRequest,
     CompressResponse,
     DlpStatsDTO,
@@ -195,6 +196,23 @@ class MockFileService(FileClientProtocol):
         )
 
 
+# Имитация трёх степеней LLMLingua-2: чем сильнее степень, тем больше слов-связок выбрасывается.
+_FILLERS_GENTLE = {"пожалуйста", "просто", "очень", "please", "very", "just"}
+_FILLERS_MEDIUM = _FILLERS_GENTLE | {"это", "также", "the", "a", "an", "also"}
+_FILLERS_STRONG = _FILLERS_MEDIUM | {"и", "в", "на", "что", "of", "and", "to", "is"}
+_FILLERS = {
+    CompressionMode.GENTLE: _FILLERS_GENTLE,
+    CompressionMode.MEDIUM: _FILLERS_MEDIUM,
+    CompressionMode.STRONG: _FILLERS_STRONG,
+}
+
+
+def _mock_compress(text: str, mode: CompressionMode) -> str:
+    words = text.split()
+    kept = [w for w in words if w.casefold() not in _FILLERS[mode]]
+    return " ".join(kept or words)
+
+
 class MockMLService(MLClientProtocol):
     """Reference ML Service mock (M01 RAG search, M02 LLMLingua-2 compression)."""
 
@@ -223,13 +241,14 @@ class MockMLService(MLClientProtocol):
             raise ClientHttpError("ml", 503, "COMPRESS_UNAVAILABLE", "ML compress unavailable")
         # Preserve IDs, order, count, and sensitive values cleanly
         compressed = [
-            FragmentDTO(id=f.id, text=" ".join(f.text.split()))
+            FragmentDTO(id=f.id, text=_mock_compress(f.text, body.config.mode))
             for f in body.fragments
         ]
         return CompressResponse(fragments=compressed)
 
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PLACEHOLDER_RE = re.compile(r"<(?:EMAIL|PHONE)_\w+>")
 _PHONE_RE = re.compile(r"\+7-\d{3}-\d{3}-\d{2}-\d{2}")
 
 
@@ -239,6 +258,7 @@ class MockDLPService(DLPClientProtocol):
     def __init__(self) -> None:
         # (request_id, check_id, masking_id) -> dict[placeholder, original]
         self._maps: dict[tuple[str, str, str], dict[str, str]] = {}
+        self._literals: dict[tuple[str, str, str], set[str]] = {}
         self.mask_calls: int = 0
         self.restore_calls: int = 0
 
@@ -263,6 +283,8 @@ class MockDLPService(DLPClientProtocol):
         email_seq = 0
         phone_seq = 0
         replacements = 0
+        # Метка, буквально присутствующая в исходном тексте, не должна совпасть с созданной
+        literals = set(_PLACEHOLDER_RE.findall(" ".join(f.text for f in body.fragments)))
         triggered: set[str] = set()
         entity_counts: dict[str, int] = {}
 
@@ -275,6 +297,8 @@ class MockDLPService(DLPClientProtocol):
                 val = match.group(0)
                 if val not in val_to_placeholder:
                     email_seq += 1
+                    while f"<EMAIL_{email_seq}>" in literals:
+                        email_seq += 1
                     ph = f"<EMAIL_{email_seq}>"
                     val_to_placeholder[val] = ph
                     placeholder_to_val[ph] = val
@@ -288,6 +312,8 @@ class MockDLPService(DLPClientProtocol):
                 val = match.group(0)
                 if val not in val_to_placeholder:
                     phone_seq += 1
+                    while f"<PHONE_{phone_seq}>" in literals:
+                        phone_seq += 1
                     ph = f"<PHONE_{phone_seq}>"
                     val_to_placeholder[val] = ph
                     placeholder_to_val[ph] = val
@@ -304,6 +330,7 @@ class MockDLPService(DLPClientProtocol):
             masked_fragments = masked_fragments[:-1]
 
         self._maps[(body.request_id, body.check_id, masking_id)] = placeholder_to_val
+        self._literals[(body.request_id, body.check_id, masking_id)] = literals
         expires_at = (
             body.deadline_at - timedelta(seconds=30)
             if self.mask_short_ttl
@@ -355,7 +382,7 @@ class MockDLPService(DLPClientProtocol):
             restored_text = body.text
 
         # Detect any remaining unknown/damaged placeholder-like token
-        remaining_placeholders = re.findall(r"<(?:EMAIL|PHONE)_\w+>", restored_text)
+        remaining_placeholders = set(_PLACEHOLDER_RE.findall(restored_text)) - self._literals.get(key, set())
         incomplete = len(remaining_placeholders) > 0
         return RestoreResultDTO(
             request_id=body.request_id,

@@ -43,6 +43,7 @@ class RoutingSettings:
     generation_deadline_seconds: int = 600
     rag_recent_messages: int = 6
     rag_max_fragments: int = 6
+    rag_max_tokens: int = 2048  # верхняя граница max_tokens для M01; фактический бюджет считается по окну
 
     backend_base_url: str = ""
     backend_service_token: str = ""
@@ -52,6 +53,15 @@ class RoutingSettings:
     ml_service_token: str = ""
     dlp_base_url: str = ""
     dlp_service_token: str = ""
+    # Выбор реализаций (routing.clients.factory)
+    file_client_mode: str = "auto"
+    ml_client_mode: str = "auto"
+    dlp_mode: str = "auto"
+    dlp_interop_base_url: str = ""
+    dlp_interop_service_token: str = ""
+    dlp_interop_timeout: float = 30.0
+    dlp_interop_poll_interval: float = 0.5
+
     llama_base_url: str = ""
     llama_service_token: str = ""
 
@@ -143,6 +153,7 @@ def load_settings(env: dict[str, str] | None = None) -> RoutingSettings:
         generation_deadline_seconds=int(mvp.get("generation_deadline_seconds", 600)),
         rag_recent_messages=int(rag_cfg.get("recent_messages", 6)),
         rag_max_fragments=int(rag_cfg.get("max_fragments", 6)),
+        rag_max_tokens=int(source.get("RAG_MAX_TOKENS") or 2048),
         backend_base_url=source.get("BACKEND_BASE_URL", ""),
         backend_service_token=_read_secret_file(source.get("BACKEND_SERVICE_TOKEN_FILE", "")),
         file_base_url=source.get("FILE_BASE_URL", ""),
@@ -151,6 +162,13 @@ def load_settings(env: dict[str, str] | None = None) -> RoutingSettings:
         ml_service_token=_read_secret_file(source.get("ML_SERVICE_TOKEN_FILE", "")),
         dlp_base_url=source.get("DLP_BASE_URL", ""),
         dlp_service_token=_read_secret_file(source.get("DLP_SERVICE_TOKEN_FILE", "")),
+        file_client_mode=source.get("FILE_CLIENT_MODE") or "auto",
+        ml_client_mode=source.get("ML_CLIENT_MODE") or "auto",
+        dlp_mode=source.get("DLP_MODE") or "auto",
+        dlp_interop_base_url=source.get("DLP_INTEROP_BASE_URL", ""),
+        dlp_interop_service_token=_read_secret_file(source.get("DLP_INTEROP_SERVICE_TOKEN_FILE", "")),
+        dlp_interop_timeout=float(source.get("DLP_INTEROP_TIMEOUT_SECONDS") or 30),
+        dlp_interop_poll_interval=float(source.get("DLP_INTEROP_POLL_INTERVAL_SECONDS") or 0.5),
         llama_base_url=source.get("LLAMA_BASE_URL", ""),
         llama_service_token=_read_secret_file(source.get("LLAMA_SERVICE_TOKEN_FILE", "")),
         tls_ca_file=source.get("TLS_CA_FILE", ""),
