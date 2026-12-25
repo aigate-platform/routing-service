@@ -86,12 +86,24 @@
 
 ---
 
+## Неделя 2 — дополнения и контрактное покрытие
+
+- **Claim и `execution_id`**: строгая проверка непустого `execution_id`, отмена подготовки при потерянном/дублированном claim, проверка привязки `execution_id` во всех последующих вызовах ([`orchestrator.py`](../src/routing/orchestration/orchestrator.py), [`test_week2_orchestration_contracts.py`](../tests/contract/test_week2_orchestration_contracts.py)).
+- **Payload hash и удержание байтов / Dispatch gate / Dispatch observation**: проверка целостности удерживаемых UTF-8 байтов (`sha256 == payload_sha256`), проверка актуальности DLP TTL и совпадения подключения перед `B13 dispatch`, различение `not_sent` / `attempted_unknown` (не помечается отправленным) / `provider_responded`, сохранение известного технического usage при ошибке LLM с нулевым персональным списанием ([`orchestrator.py`](../src/routing/orchestration/orchestrator.py), [`backend_mock.py`](../src/routing/mocks/backend_mock.py)).
+- **B13 `dlp-events` агрегация по `request_id`**: 1 агрегированный инцидент и 1 уведомление на получателя на весь `request_id`, идемпотентность повторного `check_id`, отдельная регистрация ошибок DLP, валидация отсутствия HTTP-заголовков, API-ключей и карт замен в `prepared_payload` ([`orchestrator.py`](../src/routing/orchestration/orchestrator.py), [`backend_mock.py`](../src/routing/mocks/backend_mock.py)).
+- **Удаление чата (SC-15) и идемпотентность `B14 finalize`**: удаление до gate останавливает запрос (`0` вызовов LLM); удаление во время генерации сохраняет ответ в скрытой истории без восстановления обычного доступа, без продления `purge_after` и **без публикации индексации скрытого ответа**; идентичный повтор `finalize` идемпотентно возвращает прежний результат, поздний/отличающийся → `409` ([`backend_mock.py`](../src/routing/mocks/backend_mock.py)).
+- **Метрики без PII**: состояния и длительности стадий (`gateway_routing_stage_duration_seconds_*`, `gateway_routing_stage_active`), активные генерации (`gateway_active_generations`), ошибки LLM (`gateway_llm_errors_total`), ошибки DLP (`gateway_dlp_errors_total`), глубина очереди Redis (`gateway_queue_entries`, `gateway_queue_pending`) ([`metrics.py`](../src/routing/observability/metrics.py), [`redis_transport.py`](../src/routing/worker/redis_transport.py), [`generation_worker.py`](../src/routing/worker/generation_worker.py)).
+- **Контрактные тесты и демо второй недели**: [`tests/contract/test_week2_orchestration_contracts.py`](../tests/contract/test_week2_orchestration_contracts.py) и [`demo/run_week2_demo.py`](../demo/run_week2_demo.py).
+
+---
+
 ## Команды проверки
 
 ```powershell
-# Все тесты (unit + contract + acceptance)
+# Все тесты (unit + contract + acceptance, 70 тестов)
 .\.venv\Scripts\python.exe -m pytest -v
 
-# Демо 7 сценариев на моках
+# Демо второй недели (9 сценариев) и базовое демо (7 сценариев)
+.\.venv\Scripts\python.exe demo\run_week2_demo.py
 .\.venv\Scripts\python.exe demo\run_demo.py
 ```

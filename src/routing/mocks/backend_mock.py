@@ -287,6 +287,22 @@ class ChatRecord:
     messages: list[HistoryMessageDTO] = field(default_factory=list)
     active_request_id: str | None = None
     soft_deleted: bool = False
+    deleted_at: datetime | None = None
+    purge_after: datetime | None = None
+
+
+@dataclass
+class DlpIncidentRecord:
+    """Aggregated DLP incident per request_id (one incident + one notification per recipient)."""
+
+    request_id: str
+    actor_id: str
+    model_ids: list[str] = field(default_factory=list)
+    check_ids: list[str] = field(default_factory=list)
+    total_replacements: int = 0
+    triggered_rule_ids: set[str] = field(default_factory=set)
+    notified_recipients: set[str] = field(default_factory=set)
+    notification_count: int = 0
 
 
 @dataclass
@@ -320,8 +336,11 @@ class RequestRecord:
     warnings: list[WarningDTO] = field(default_factory=list)
     sources: list[SourceRefDTO] = field(default_factory=list)
     dlp_events: list[DlpEventRequest] = field(default_factory=list)
+    dlp_error_events: list[DlpEventRequest] = field(default_factory=list)
     context_marked_sent: bool = False
     stage_history: list[str] = field(default_factory=list)
+    finalize_fingerprint: str | None = None
+    finalize_response: FinalizeResponse | None = None
 
 
 class MockBackendService(BackendClientProtocol):
@@ -348,6 +367,10 @@ class MockBackendService(BackendClientProtocol):
         self.blocked_users: set[str] = set()
         self.revoked_files: set[str] = set()
         self.incident_viewers: dict[str, set[str]] = {}  # incident_id -> set of actor_ids (read-only)
+        self.security_recipients: list[str] = ["admin-1", "moderator-1"]
+        self.dlp_incidents: dict[str, DlpIncidentRecord] = {}  # request_id -> aggregated incident
+        self.dlp_error_records: list[tuple[str, DlpEventRequest]] = []  # (request_id, failed event)
+        self.indexing_jobs_published: list[str] = []  # assistant message_ids published to Q3 indexing
 
         self.system_prompt: str = "You are a helpful corporate AI assistant."
         self.compression = CompressionConfigDTO(enabled=False, mode=CompressionMode.GENTLE)
@@ -396,6 +419,20 @@ class MockBackendService(BackendClientProtocol):
 
     def revoke_file(self, file_id: str) -> None:
         self.revoked_files.add(file_id)
+
+    def soft_delete_chat(self, chat_id: str, *, retention_days: int = 30) -> ChatRecord:
+        """Mark chat as soft-deleted (SC-15): hides from normal access/RAG without purging active requests."""
+        chat = self.chats[chat_id]
+        now = self.clock.now().astimezone(timezone.utc)
+        chat.soft_deleted = True
+        if chat.deleted_at is None:
+            chat.deleted_at = now
+            chat.purge_after = now + timedelta(days=retention_days)
+        return chat
+
+    def get_hidden_chat_messages_for_service(self, chat_id: str) -> list[HistoryMessageDTO]:
+        """Service-level inspection (e.g. incident investigation before purge)."""
+        return list(self.chats[chat_id].messages)
 
     def bump_settings_version(self) -> int:
         self.settings_version += 1
@@ -706,9 +743,43 @@ class MockBackendService(BackendClientProtocol):
         self, request_id: str, body: DlpEventRequest, *, execution_id: str, trace_id: str
     ) -> AckDTO:
         req = self._require_active_execution(request_id, execution_id, trace_id)
-        # Idempotent by check_id
+
+        if body.status == DlpEventStatus.FAILED:
+            if not any(ev.check_id == body.check_id for ev in req.dlp_error_events):
+                req.dlp_error_events.append(body)
+                req.dlp_events.append(body)
+                self.dlp_error_records.append((request_id, body))
+            return AckDTO(accepted=True)
+
+        # Reject forbidden secrets/headers/maps in prepared_payload
+        forbidden = {"headers", "authorization", "api_key", "replacement_map", "placeholders", "originals", "map"}
+        if body.prepared_payload and (forbidden & {k.lower() for k in body.prepared_payload.keys()}):
+            raise ClientHttpError("backend", 422, "UNSAFE_DLP_PAYLOAD", "Prepared payload contains forbidden keys")
+
+        # Idempotent by check_id (or check_id + model_id): repeat must NOT increment counters!
+        already_recorded_check = any(
+            ev.check_id == body.check_id and ev.status == DlpEventStatus.DONE for ev in req.dlp_events
+        )
         if not any(ev.check_id == body.check_id and ev.model_id == body.model_id for ev in req.dlp_events):
             req.dlp_events.append(body)
+
+        # Aggregate DLP detections by request_id: 1 incident and 1 notification per recipient per request_id
+        if body.statistics and body.statistics.replacement_count > 0:
+            inc = self.dlp_incidents.get(request_id)
+            if inc is None:
+                inc = DlpIncidentRecord(request_id=request_id, actor_id=req.actor_id)
+                self.dlp_incidents[request_id] = inc
+                for recipient in self.security_recipients:
+                    if recipient not in inc.notified_recipients:
+                        inc.notified_recipients.add(recipient)
+                        inc.notification_count += 1
+            if not already_recorded_check:
+                inc.check_ids.append(body.check_id)
+                inc.total_replacements += body.statistics.replacement_count
+                inc.triggered_rule_ids.update(body.statistics.triggered_rule_ids)
+            if body.model_id not in inc.model_ids:
+                inc.model_ids.append(body.model_id)
+
         return AckDTO(accepted=True)
 
     async def authorize_dispatch(
@@ -801,8 +872,18 @@ class MockBackendService(BackendClientProtocol):
         if req.execution_id != execution_id:
             raise ClientHttpError("backend", 409, "EXECUTION_MISMATCH", "Execution mismatch")
 
-        # Already terminal -> reject late/different result with 409 without modifying state/history/quota!
+        canonical_fin = json.dumps(
+            {"execution_id": execution_id, "body": body.model_dump(mode="json", exclude_none=True)},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        fin_fingerprint = hashlib.sha256(canonical_fin.encode("utf-8")).hexdigest()
+
+        # Already terminal: identical finalize returns previous response idempotently;
+        # different/late finalize returns 409 without modifying state, history, or quota!
         if req.status in (RequestStatus.COMPLETED, RequestStatus.FAILED):
+            if req.finalize_fingerprint == fin_fingerprint and req.finalize_response is not None:
+                return req.finalize_response
             raise ClientHttpError("backend", 409, "ALREADY_TERMINAL", "Late finalize rejected")
 
         chat = self.chats[req.chat_id]
@@ -827,7 +908,7 @@ class MockBackendService(BackendClientProtocol):
 
             ans_msg_id = f"msg-{uuid.uuid4().hex[:10]}"
             req.answer_message_id = ans_msg_id
-            # Save assistant answer to chat (even if sender was removed after dispatch: SC-05A!)
+            # Save assistant answer to chat (even if sender removed OR chat soft-deleted after dispatch: SC-05A/SC-15!)
             chat.messages.append(
                 HistoryMessageDTO(
                     id=ans_msg_id,
@@ -842,15 +923,21 @@ class MockBackendService(BackendClientProtocol):
                     ),
                 )
             )
+            # Publish Q3 indexing ONLY for non-deleted chats; NEVER index hidden answers of soft-deleted chats!
+            if not chat.soft_deleted:
+                self.indexing_jobs_published.append(ans_msg_id)
             if chat.active_request_id == request_id:
                 chat.active_request_id = None
 
-            return FinalizeResponse(
+            resp = FinalizeResponse(
                 request_id=request_id,
                 status=FinalizeStatus.COMPLETED,
                 quota_charged=charged,
                 message_id=ans_msg_id,
             )
+            req.finalize_fingerprint = fin_fingerprint
+            req.finalize_response = resp
+            return resp
 
         # FAILED: release reservation with 0 personal charge, keep technical usage, release chat lock
         self.quota.release(request_id)
@@ -866,11 +953,14 @@ class MockBackendService(BackendClientProtocol):
         if chat.active_request_id == request_id:
             chat.active_request_id = None
 
-        return FinalizeResponse(
+        resp = FinalizeResponse(
             request_id=request_id,
             status=FinalizeStatus.FAILED,
             quota_charged=0,
         )
+        req.finalize_fingerprint = fin_fingerprint
+        req.finalize_response = resp
+        return resp
 
     async def get_settings(self, *, trace_id: str) -> SettingsDTO:
         return SettingsDTO(

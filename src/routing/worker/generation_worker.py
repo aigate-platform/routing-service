@@ -67,10 +67,18 @@ class GenerationWorker:
     async def check_readiness(self) -> tuple[bool, str]:
         return await self._transport.check_readiness()
 
+    async def _refresh_queue_depth_metric(self) -> None:
+        try:
+            entries, pending = await self._transport.get_queue_depth()
+            self._metrics.set_queue_depth(entries, pending, queue="generation")
+        except Exception:
+            pass
+
     async def process_single_entry(self, entry: QueueEntry, *, trace_id: str | None = None) -> JobOutcome | None:
         """Process one delivered queue entry through validation -> orchestrator -> conditional ACK+XDEL."""
         started = time.monotonic()
         self._metrics.inc_worker_active()
+        await self._refresh_queue_depth_metric()
         try:
             try:
                 job = parse_generation_job_fields(
@@ -150,6 +158,7 @@ class GenerationWorker:
                 )
             return outcome
         finally:
+            await self._refresh_queue_depth_metric()
             self._metrics.dec_worker_active()
 
     async def poll_once(self) -> JobOutcome | None:

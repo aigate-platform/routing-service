@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 import uuid
 from datetime import timezone
 from typing import Any
@@ -224,7 +225,22 @@ class GenerationOrchestrator:
                 error_code=RoutingErrorCode.INTERNAL_ERROR.value,
             )
 
-        execution_id = claim.execution_id
+        execution_id = (claim.execution_id or "").strip()
+        if not execution_id:
+            log_event(
+                self._logger,
+                logging.ERROR,
+                "claim_missing_execution_id_aborting",
+                trace_id=trace_id,
+                request_id=job.request_id,
+            )
+            return JobOutcome(
+                request_id=job.request_id,
+                result="claim_error",
+                can_ack_and_delete=False,
+                error_code=RoutingErrorCode.INTERNAL_ERROR.value,
+            )
+
         sm = RequestStateMachine(
             request_id=job.request_id,
             deadline_at=claim.deadline_at,
@@ -235,7 +251,9 @@ class GenerationOrchestrator:
         dispatch_id: str | None = None
         delivery: DeliveryStatus = DeliveryStatus.NOT_SENT
         technical_usage: UsageDTO | None = None
+        stage_tracker: dict[str, Any] = {"stage": None, "started_at": None}
 
+        self._metrics.inc_active_generations()
         try:
             # 2. Fetch trusted RequestContext from Backend (B11)
             self._check_deadline(sm)
@@ -248,7 +266,7 @@ class GenerationOrchestrator:
                 raise OrchestrationError(RoutingErrorCode.INTERNAL_ERROR, "Mismatched request_id in context.")
 
             # Stage: preparing
-            await self._advance_stage(sm, RequestStage.PREPARING, execution_id, trace_id, warnings)
+            await self._advance_stage(sm, RequestStage.PREPARING, execution_id, trace_id, warnings, stage_tracker)
 
             # 3. Verify write permission early (also blocks incident read-only actors)
             await self._verify_access(
@@ -265,7 +283,7 @@ class GenerationOrchestrator:
             # 4. Mandatory attachments (F06 prepare + poll text within remaining Q1 deadline)
             mandatory_files: list[SourceTextDTO] = []
             if ctx.file_ids:
-                await self._advance_stage(sm, RequestStage.EXTRACTING, execution_id, trace_id, warnings)
+                await self._advance_stage(sm, RequestStage.EXTRACTING, execution_id, trace_id, warnings, stage_tracker)
                 mandatory_files = await self._prepare_and_fetch_files(sm, ctx, execution_id, trace_id)
 
             # 5. Selected skills in exact order (F04)
@@ -276,7 +294,7 @@ class GenerationOrchestrator:
             # 6. Direct recent history + optional RAG (M01)
             recent_history = self._select_recent_history(ctx.history)
             rag_fragments: list[RagFragmentDTO] = []
-            await self._advance_stage(sm, RequestStage.RETRIEVING, execution_id, trace_id, warnings)
+            await self._advance_stage(sm, RequestStage.RETRIEVING, execution_id, trace_id, warnings, stage_tracker)
             rag_fragments = await self._search_rag_optional(ctx, recent_history, execution_id, trace_id, warnings)
 
             # 7. Assemble ordered context items (preserving roles, provenance, priority)
@@ -290,7 +308,7 @@ class GenerationOrchestrator:
 
             # 8. Optional compression (M02) before DLP Mask
             if ctx.compression.enabled and items:
-                await self._advance_stage(sm, RequestStage.COMPRESSING, execution_id, trace_id, warnings)
+                await self._advance_stage(sm, RequestStage.COMPRESSING, execution_id, trace_id, warnings, stage_tracker)
                 items = await self._compress_optional(ctx, items, execution_id, trace_id, warnings)
 
             # 8a. Бюджет окна до Mask: сокращаем только необязательное (routing.context.budget)
@@ -314,11 +332,18 @@ class GenerationOrchestrator:
                 execution_id=execution_id,
                 trace_id=trace_id,
                 warnings=warnings,
+                stage_tracker=stage_tracker,
             )
             selected_model_id = selected_model.model_id
 
-            # 10. Pre-dispatch re-verification of file sources (F07) and Backend access (B05)
+            # 10. Pre-dispatch re-verification of file sources (F07), DLP TTL, payload bytes & Backend access (B05)
             self._check_deadline(sm)
+            self._verify_dlp_and_payload_integrity(
+                mask_res=mask_res,
+                sm=sm,
+                payload_bytes=payload_bytes,
+                payload_sha256=payload_sha256,
+            )
             await self._reverify_file_sources(ctx, included_sources, execution_id, trace_id)
             await self._verify_access(
                 action=AccessAction.DISPATCH,
@@ -334,7 +359,7 @@ class GenerationOrchestrator:
                 self._metrics.inc_timeout("generation")
                 raise OrchestrationError(RoutingErrorCode.REQUEST_TIMEOUT)
 
-            # Fetch model connection credentials (B18) and confirm model_config_version
+            # Fetch model connection credentials (B18) and confirm model_config_version + binding
             conn = await self._fetch_model_connection(
                 selected_model, ctx.request_id, execution_id, trace_id
             )
@@ -353,8 +378,8 @@ class GenerationOrchestrator:
             )
             dispatch_id = dispatch_res.dispatch_id
 
-            # 12. Single-shot LLM call (NO retries, NO fallback model)
-            await self._advance_stage(sm, RequestStage.GENERATING, execution_id, trace_id, warnings)
+            # 12. Single-shot LLM call (NO retries, NO fallback model, exact held payload_bytes & connection)
+            await self._advance_stage(sm, RequestStage.GENERATING, execution_id, trace_id, warnings, stage_tracker)
             llm_timeout = max(0.5, sm.remaining_for_llm_seconds(self._clock.now()))
             try:
                 llm_res = await self._llm.generate(
@@ -375,20 +400,25 @@ class GenerationOrchestrator:
                 await self._safe_record_observation(
                     ctx.request_id, dispatch_id, delivery, execution_id, trace_id
                 )
-                raise map_llm_error(exc) from exc
+                mapped_err = map_llm_error(exc)
+                self._metrics.inc_llm_error(mapped_err.code.value)
+                raise mapped_err from exc
             except ClientHttpError as exc:
                 delivery = DeliveryStatus.PROVIDER_RESPONDED
-                technical_usage = UsageDTO(input_tokens=None, output_tokens=None, kind=UsageKind.UNKNOWN)
+                technical_usage = self._extract_known_error_usage(exc)
                 await self._safe_record_observation(
                     ctx.request_id, dispatch_id, delivery, execution_id, trace_id
                 )
-                raise map_llm_error(exc) from exc
+                mapped_err = map_llm_error(exc)
+                self._metrics.inc_llm_error(mapped_err.code.value)
+                raise mapped_err from exc
             except Exception as exc:
                 delivery = DeliveryStatus.ATTEMPTED_UNKNOWN
                 technical_usage = UsageDTO(input_tokens=None, output_tokens=None, kind=UsageKind.UNKNOWN)
                 await self._safe_record_observation(
                     ctx.request_id, dispatch_id, delivery, execution_id, trace_id
                 )
+                self._metrics.inc_llm_error(RoutingErrorCode.LLM_PROVIDER_ERROR.value)
                 raise OrchestrationError(RoutingErrorCode.LLM_PROVIDER_ERROR) from exc
 
             delivery = DeliveryStatus.PROVIDER_RESPONDED
@@ -396,7 +426,21 @@ class GenerationOrchestrator:
                 ctx.request_id, dispatch_id, delivery, execution_id, trace_id
             )
 
+            # Capture any known provider usage BEFORE validating response so technical_usage is never lost on failure
+            if llm_res.prompt_tokens is not None or llm_res.completion_tokens is not None:
+                kind = (
+                    UsageKind.ACTUAL
+                    if (llm_res.prompt_tokens is not None and llm_res.completion_tokens is not None)
+                    else UsageKind.UNKNOWN
+                )
+                technical_usage = UsageDTO(
+                    input_tokens=llm_res.prompt_tokens,
+                    output_tokens=llm_res.completion_tokens,
+                    kind=kind,
+                )
+
             if not isinstance(llm_res.content, str) or not llm_res.finish_reason:
+                self._metrics.inc_llm_error(RoutingErrorCode.LLM_INVALID_RESPONSE.value)
                 raise OrchestrationError(RoutingErrorCode.LLM_INVALID_RESPONSE)
 
             # Compute / normalize Usage BEFORE Restore (missing components estimated locally)
@@ -410,7 +454,7 @@ class GenerationOrchestrator:
             technical_usage = final_usage
 
             # 13. Mandatory DLP Restore (D02) — degradation after successful LLM yields RESTORE_INCOMPLETE
-            await self._advance_stage(sm, RequestStage.RESTORING, execution_id, trace_id, warnings)
+            await self._advance_stage(sm, RequestStage.RESTORING, execution_id, trace_id, warnings, stage_tracker)
             final_answer = await self._restore_answer(
                 request_id=ctx.request_id,
                 check_id=check_id,
@@ -421,6 +465,8 @@ class GenerationOrchestrator:
             )
 
             # 14. Terminal Finalize: COMPLETED (B14)
+            self._close_current_stage_metric(stage_tracker)
+            self._metrics.enter_stage("completed")
             sm.complete(at=self._clock.now())
             finalize_body = FinalizeRequest(
                 status=FinalizeStatus.COMPLETED,
@@ -442,6 +488,8 @@ class GenerationOrchestrator:
             )
 
         except OrchestrationError as exc:
+            self._close_current_stage_metric(stage_tracker)
+            self._metrics.enter_stage("failed")
             self._metrics.inc_error(exc.code.value)
             if not sm.is_terminal:
                 sm.fail(at=self._clock.now())
@@ -465,6 +513,8 @@ class GenerationOrchestrator:
                 error_code=exc.code.value,
             )
         except ClientHttpError as exc:
+            self._close_current_stage_metric(stage_tracker)
+            self._metrics.enter_stage("failed")
             mapped = self._map_unexpected_http_error(exc)
             self._metrics.inc_error(mapped.code.value)
             if not sm.is_terminal:
@@ -488,6 +538,8 @@ class GenerationOrchestrator:
                 error_code=mapped.code.value,
             )
         except Exception:
+            self._close_current_stage_metric(stage_tracker)
+            self._metrics.enter_stage("failed")
             self._metrics.inc_error(RoutingErrorCode.INTERNAL_ERROR.value)
             if not sm.is_terminal:
                 sm.fail(at=self._clock.now())
@@ -510,6 +562,9 @@ class GenerationOrchestrator:
                 dispatch_id=dispatch_id,
                 error_code=err.code.value,
             )
+        finally:
+            self._close_current_stage_metric(stage_tracker)
+            self._metrics.dec_active_generations()
 
     # ------------------------------------------------------------------
     # Pipeline steps
@@ -520,6 +575,55 @@ class GenerationOrchestrator:
             self._metrics.inc_timeout("generation")
             raise OrchestrationError(RoutingErrorCode.REQUEST_TIMEOUT)
 
+    def _close_current_stage_metric(self, stage_tracker: dict[str, Any]) -> None:
+        cur_stage = stage_tracker.get("stage")
+        started_at = stage_tracker.get("started_at")
+        if cur_stage is not None and started_at is not None:
+            self._metrics.leave_stage(cur_stage, time.monotonic() - started_at)
+            stage_tracker["stage"] = None
+            stage_tracker["started_at"] = None
+
+    def _verify_dlp_and_payload_integrity(
+        self,
+        *,
+        mask_res: MaskResultDTO,
+        sm: RequestStateMachine,
+        payload_bytes: bytes,
+        payload_sha256: str,
+    ) -> None:
+        if hashlib.sha256(payload_bytes).hexdigest() != payload_sha256:
+            raise OrchestrationError(RoutingErrorCode.INTERNAL_ERROR, "Held payload bytes hash mismatch.")
+        now_utc = self._clock.now().astimezone(timezone.utc)
+        expires_utc = mask_res.expires_at.astimezone(timezone.utc)
+        if expires_utc <= now_utc or expires_utc < sm.deadline_at:
+            self._metrics.inc_dlp_error(RoutingErrorCode.DLP_TTL_INSUFFICIENT.value)
+            raise OrchestrationError(RoutingErrorCode.DLP_TTL_INSUFFICIENT)
+
+    @staticmethod
+    def _extract_known_error_usage(exc: ClientHttpError) -> UsageDTO:
+        details = exc.details or {}
+        usage_raw = details.get("usage")
+        if isinstance(usage_raw, dict):
+            p = usage_raw.get("prompt_tokens", usage_raw.get("input_tokens"))
+            c = usage_raw.get("completion_tokens", usage_raw.get("output_tokens"))
+            if isinstance(p, int) or isinstance(c, int):
+                kind = UsageKind.ACTUAL if (isinstance(p, int) and isinstance(c, int)) else UsageKind.UNKNOWN
+                return UsageDTO(
+                    input_tokens=p if isinstance(p, int) and p >= 0 else None,
+                    output_tokens=c if isinstance(c, int) and c >= 0 else None,
+                    kind=kind,
+                )
+        return UsageDTO(input_tokens=None, output_tokens=None, kind=UsageKind.UNKNOWN)
+
+    @staticmethod
+    def _assert_safe_prepared_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        """Ensure prepared_payload sent to B13 dlp-events contains NO headers, API keys, or replacement maps."""
+        forbidden = {"headers", "authorization", "api_key", "replacement_map", "placeholders", "originals", "map"}
+        overlap = forbidden & {k.lower() for k in payload.keys()}
+        if overlap:
+            raise OrchestrationError(RoutingErrorCode.INTERNAL_ERROR, "Forbidden secret fields in prepared_payload.")
+        return payload
+
     async def _advance_stage(
         self,
         sm: RequestStateMachine,
@@ -527,10 +631,20 @@ class GenerationOrchestrator:
         execution_id: str,
         trace_id: str,
         warnings: list[WarningDTO],
+        stage_tracker: dict[str, Any] | None = None,
     ) -> None:
         self._check_deadline(sm)
         record = sm.transition_stage(stage, at=self._clock.now())
-        self._metrics.inc_stage(stage.value)
+        now_mono = time.monotonic()
+        if stage_tracker is not None:
+            prev_stage = stage_tracker.get("stage")
+            prev_started = stage_tracker.get("started_at")
+            prev_dur = (now_mono - prev_started) if (prev_stage is not None and prev_started is not None) else None
+            self._metrics.enter_stage(stage.value, previous_stage=prev_stage, previous_duration_seconds=prev_dur)
+            stage_tracker["stage"] = stage.value
+            stage_tracker["started_at"] = now_mono
+        else:
+            self._metrics.inc_stage(stage.value)
         log_event(
             self._logger,
             logging.INFO,
@@ -846,8 +960,9 @@ class GenerationOrchestrator:
         execution_id: str,
         trace_id: str,
         warnings: list[WarningDTO],
+        stage_tracker: dict[str, Any] | None = None,
     ) -> tuple[str, MaskResultDTO, list[dict[str, str]]]:
-        await self._advance_stage(sm, RequestStage.MASKING, execution_id, trace_id, warnings)
+        await self._advance_stage(sm, RequestStage.MASKING, execution_id, trace_id, warnings, stage_tracker)
         check_id = f"chk-{uuid.uuid4().hex[:12]}"
         fragments = [FragmentDTO(id=it.fragment_id, text=it.text) for it in items]
 
@@ -870,6 +985,7 @@ class GenerationOrchestrator:
             )
         except Exception as exc:
             mapped = map_dlp_mask_error(exc)
+            self._metrics.inc_dlp_error(mapped.code.value)
             # Record failed DLP event via Backend (fail-closed, 0 LLM calls)
             await self._safe_record_dlp_event(
                 ctx.request_id,
@@ -915,6 +1031,7 @@ class GenerationOrchestrator:
         execution_id: str,
         trace_id: str,
         warnings: list[WarningDTO],
+        stage_tracker: dict[str, Any] | None = None,
     ) -> tuple[ModelDTO, MaskResultDTO, str, dict[str, Any], bytes, str, str, list[SourceRefDTO], int]:
         prelim_model_id = (
             ctx.model_selection
@@ -932,9 +1049,10 @@ class GenerationOrchestrator:
             execution_id=execution_id,
             trace_id=trace_id,
             warnings=warnings,
+            stage_tracker=stage_tracker,
         )
 
-        await self._advance_stage(sm, RequestStage.CHECKING_QUOTA, execution_id, trace_id, warnings)
+        await self._advance_stage(sm, RequestStage.CHECKING_QUOTA, execution_id, trace_id, warnings, stage_tracker)
 
         candidates, est_by_model = self._evaluate_candidates(ctx, masked_messages)
 
@@ -949,9 +1067,10 @@ class GenerationOrchestrator:
                 execution_id=execution_id,
                 trace_id=trace_id,
                 warnings=warnings,
+                stage_tracker=stage_tracker,
             )
             current_items = mandatory_only
-            await self._advance_stage(sm, RequestStage.CHECKING_QUOTA, execution_id, trace_id, warnings)
+            await self._advance_stage(sm, RequestStage.CHECKING_QUOTA, execution_id, trace_id, warnings, stage_tracker)
             candidates, est_by_model = self._evaluate_candidates(ctx, masked_messages)
 
         if not candidates:
@@ -969,6 +1088,7 @@ class GenerationOrchestrator:
             payload_dict, payload_bytes, payload_sha256 = self._serialize_provider_payload(
                 candidate, masked_messages
             )
+            safe_prepared_payload = self._assert_safe_prepared_payload(payload_dict)
 
             # Record prepared (NOT sent) DLP event + protected payload copy via Backend (B13)
             await self._backend.record_dlp_event(
@@ -979,7 +1099,7 @@ class GenerationOrchestrator:
                     status=DlpEventStatus.DONE,
                     masking_id=mask_res.masking_id,
                     statistics=mask_res.statistics,
-                    prepared_payload=payload_dict,
+                    prepared_payload=safe_prepared_payload,
                     payload_sha256=payload_sha256,
                 ),
                 execution_id=execution_id,
@@ -1151,7 +1271,11 @@ class GenerationOrchestrator:
         except ClientTransportError as exc:
             raise OrchestrationError(RoutingErrorCode.MODEL_UNAVAILABLE) from exc
 
-        if conn.model_config_version != model.model_config_version:
+        if (
+            conn.model_config_version != model.model_config_version
+            or conn.model_id != model.model_id
+            or conn.provider_model_id != model.provider_model_id
+        ):
             raise OrchestrationError(RoutingErrorCode.CONFIG_CHANGED)
         return conn
 
@@ -1230,6 +1354,7 @@ class GenerationOrchestrator:
                 trace_id=trace_id,
             )
         except (ClientError, Exception):
+            self._metrics.inc_dlp_error(RoutingWarningCode.RESTORE_INCOMPLETE.value)
             warnings.append(
                 make_warning(
                     RoutingWarningCode.RESTORE_INCOMPLETE,
@@ -1249,6 +1374,7 @@ class GenerationOrchestrator:
             return raw_answer
 
         if restore_res.request_id != request_id or restore_res.check_id != check_id:
+            self._metrics.inc_dlp_error(RoutingWarningCode.RESTORE_INCOMPLETE.value)
             warnings.append(
                 make_warning(
                     RoutingWarningCode.RESTORE_INCOMPLETE,
@@ -1258,6 +1384,7 @@ class GenerationOrchestrator:
             return raw_answer
 
         if restore_res.incomplete:
+            self._metrics.inc_dlp_error(RoutingWarningCode.RESTORE_INCOMPLETE.value)
             warnings.append(
                 make_warning(
                     RoutingWarningCode.RESTORE_INCOMPLETE,

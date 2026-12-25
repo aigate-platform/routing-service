@@ -39,6 +39,8 @@ class QueueTransportProtocol(Protocol):
 
     async def ack_and_delete(self, entry_id: str) -> tuple[int, int]: ...
 
+    async def get_queue_depth(self) -> tuple[int, int]: ...
+
     async def close(self) -> None: ...
 
 
@@ -143,6 +145,16 @@ class RedisStreamTransport(QueueTransportProtocol):
             return int(res[0]), int(res[1])
         return 0, 0
 
+    async def get_queue_depth(self) -> tuple[int, int]:
+        """Return (XLEN, pending_count) for safe Redis queue depth metrics."""
+        try:
+            entries = int(await self._ops_client.xlen(self._stream_key))
+            pending_info = await self._ops_client.xpending(self._stream_key, self._consumer_group)
+            pending = int(pending_info.get("pending", 0)) if isinstance(pending_info, dict) else 0
+            return entries, pending
+        except RedisError:
+            return 0, 0
+
     async def close(self) -> None:
         await self._read_client.aclose()
         await self._ops_client.aclose()
@@ -229,6 +241,9 @@ class InMemoryQueueTransport(QueueTransportProtocol):
         deleted = 1 if self._entries.pop(entry_id, None) is not None else 0
         self._acked_deleted.append(entry_id)
         return acked, deleted
+
+    async def get_queue_depth(self) -> tuple[int, int]:
+        return len(self._entries), len(self._pending)
 
     async def close(self) -> None:
         self._event.set()

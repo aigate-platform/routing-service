@@ -2,6 +2,7 @@
 
 from routing.mocks.backend_mock import (
     ChatRecord,
+    DlpIncidentRecord,
     MockBackendService,
     QuotaBucketState,
     QuotaLedger,
@@ -16,6 +17,7 @@ from routing.mocks.downstream_mocks import (
 
 __all__ = [
     "ChatRecord",
+    "DlpIncidentRecord",
     "MockBackendService",
     "MockDLPService",
     "MockFileService",
