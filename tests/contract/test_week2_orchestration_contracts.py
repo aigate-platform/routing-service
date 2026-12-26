@@ -691,3 +691,67 @@ async def test_metrics_track_stages_durations_llm_dlp_errors_and_queue_depth_wit
     assert "alice" not in rendered
     assert "ivan@example.com" not in rendered
     assert "req-" not in rendered
+
+
+# ---------------------------------------------------------------------------
+# 18. Blocked user (USER_BLOCKED) & Damaged placeholder with live DLP map
+# ---------------------------------------------------------------------------
+
+
+async def test_blocked_user_rejected_at_intake_and_stopped_before_llm() -> None:
+    clock, queue, backend, files, ml, dlp, llm, metrics, orchestrator, worker = _make_harness()
+    backend.create_chat("chat-blk", owner_id="alice")
+    backend.quota.set_limits("alice", "model-cheap", hour=5000, day=20000, week=50000)
+
+    # Case A: User accepted message, then blocked BEFORE worker reaches gate -> fail-closed USER_BLOCKED, 0 LLM calls
+    acc = backend.send_message(
+        chat_id="chat-blk",
+        actor_id="alice",
+        idempotency_key="blk-1",
+        body=MessageSendDTO(text="Hello", model="model-cheap", file_ids=[], skill_ids=[]),
+    )
+    backend.blocked_users.add("alice")
+
+    out = await worker.poll_once()
+    assert out and out.result == "failed" and out.error_code == RoutingErrorCode.USER_BLOCKED.value
+    assert llm.call_count == 0
+    assert backend.requests[acc.request_id].quota_charged == 0
+    assert backend.requests[acc.request_id].context_marked_sent is False
+    assert backend.chats["chat-blk"].active_request_id is None
+
+    # Case B: Blocked user attempting new send_message -> 403 USER_BLOCKED immediately
+    with pytest.raises(ClientHttpError) as exc:
+        backend.send_message(
+            chat_id="chat-blk",
+            actor_id="alice",
+            idempotency_key="blk-2",
+            body=MessageSendDTO(text="Second try", model="model-cheap", file_ids=[], skill_ids=[]),
+        )
+    assert exc.value.status_code == 403 and exc.value.code == RoutingErrorCode.USER_BLOCKED.value
+
+
+async def test_damaged_placeholder_with_live_map_completes_with_restore_incomplete() -> None:
+    clock, queue, backend, files, ml, dlp, llm, metrics, orchestrator, worker = _make_harness()
+    backend.create_chat("chat-dmg", owner_id="alice")
+    backend.quota.set_limits("alice", "model-cheap", hour=5000, day=20000, week=50000)
+
+    # Model echoes both the valid placeholder <EMAIL_1> AND a damaged/unknown placeholder <EMAIL_BROKEN>
+    llm.response_builder = lambda _body: "Valid: <EMAIL_1>, damaged: <EMAIL_BROKEN>."
+
+    acc = backend.send_message(
+        chat_id="chat-dmg",
+        actor_id="alice",
+        idempotency_key="dmg-1",
+        body=MessageSendDTO(text="Email ivan@example.com", model="model-cheap", file_ids=[], skill_ids=[]),
+    )
+    out = await worker.poll_once()
+
+    assert out and out.result == "completed"
+    req = backend.requests[acc.request_id]
+    assert req.status == RequestStatus.COMPLETED
+    # Valid placeholder restored, damaged placeholder kept as-is without guessing!
+    assert "Valid: ivan@example.com" in (req.answer or "")
+    assert "<EMAIL_BROKEN>" in (req.answer or "")
+    assert any(w.code == RoutingWarningCode.RESTORE_INCOMPLETE.value for w in req.warnings)
+    assert req.quota_charged == 250  # normal usage charged
+    assert metrics.snapshot()["dlp_errors_total"]["RESTORE_INCOMPLETE"] == 1

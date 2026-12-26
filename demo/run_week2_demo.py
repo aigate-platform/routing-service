@@ -291,6 +291,28 @@ async def main() -> None:
     assert backend.requests[a.request_id].context_marked_sent is False
     fail_cases_summary.append("DISPATCH_UNKNOWN")
 
+    # 2f. Blocked user before gate (USER_BLOCKED)
+    a = backend.send_message(
+        chat_id="chat-full", actor_id="alice", idempotency_key="fc-blocked",
+        body=MessageSendDTO(text="Before block", model="model-cheap", file_ids=[], skill_ids=[]),
+    )
+    backend.blocked_users.add("alice")
+    await worker.poll_once()
+    assert backend.requests[a.request_id].error.code == RoutingErrorCode.USER_BLOCKED.value
+    backend.blocked_users.remove("alice")
+    fail_cases_summary.append("USER_BLOCKED")
+
+    # 2g. Quota exceeded on manual model
+    backend.quota.set_limits("alice", "model-expensive", hour=1, day=1, week=1)
+    a = backend.send_message(
+        chat_id="chat-full", actor_id="alice", idempotency_key="fc-quota",
+        body=MessageSendDTO(text="No quota", model="model-expensive", file_ids=[], skill_ids=[]),
+    )
+    await worker.poll_once()
+    assert backend.requests[a.request_id].error.code == RoutingErrorCode.QUOTA_EXCEEDED.value
+    backend.quota.set_limits("alice", "model-expensive", hour=5000, day=20000, week=50000)
+    fail_cases_summary.append("QUOTA_EXCEEDED")
+
     assert llm.call_count == llm_before
     print(f"[2] All pre-LLM fail-closed cases ({', '.join(fail_cases_summary)}): extra_llm_calls=0, context_sent=False")
 
@@ -400,7 +422,7 @@ async def main() -> None:
     )
 
     # ------------------------------------------------------------------
-    # 8. RESTORE_INCOMPLETE after successful LLM
+    # 8. RESTORE_INCOMPLETE (lost map + damaged placeholder with live map)
     # ------------------------------------------------------------------
     dlp.restore_drop_map = True
     r_ri = backend.send_message(
@@ -411,7 +433,21 @@ async def main() -> None:
     dlp.restore_drop_map = False
     req_ri = backend.requests[r_ri.request_id]
     assert o_ri.result == "completed" and any(w.code == RoutingWarningCode.RESTORE_INCOMPLETE.value for w in req_ri.warnings)
-    print(f"[8] RESTORE_INCOMPLETE: status={req_ri.status.value}, warning=RESTORE_INCOMPLETE, quota_charged={req_ri.quota_charged}")
+
+    llm.response_builder = lambda _body: "Restored: <EMAIL_1>, damaged: <EMAIL_BROKEN>."
+    r_dmg = backend.send_message(
+        chat_id="chat-full", actor_id="alice", idempotency_key="ri-dmg-w2",
+        body=MessageSendDTO(text="Send to lead@corp.test", model="model-cheap", file_ids=[], skill_ids=[]),
+    )
+    o_dmg = await worker.poll_once()
+    llm.response_builder = None
+    req_dmg = backend.requests[r_dmg.request_id]
+    assert o_dmg.result == "completed" and "lead@corp.test" in (req_dmg.answer or "") and "<EMAIL_BROKEN>" in (req_dmg.answer or "")
+    assert any(w.code == RoutingWarningCode.RESTORE_INCOMPLETE.value for w in req_dmg.warnings)
+    print(
+        f"[8] RESTORE_INCOMPLETE (lost map & damaged placeholder): status={req_dmg.status.value}, "
+        f"partial_restore_ok=True, quota_charged={req_dmg.quota_charged}"
+    )
 
     # ------------------------------------------------------------------
     # 9. Dispatch observation (`attempted_unknown`) + PII-safe metrics snapshot
