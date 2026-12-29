@@ -13,6 +13,7 @@ DLP_MODE:                         auto | native | interop | mock | stub
 
 from __future__ import annotations
 
+import ssl
 from typing import Any
 
 from routing.clients.downstream_http import HttpDLPClient, HttpFileClient, HttpMLClient
@@ -33,11 +34,26 @@ def _resolve(settings: RoutingSettings, name: str, mode: str, base_url: str, *, 
     return mode
 
 
+def tls_verify(settings: RoutingSettings) -> bool | ssl.SSLContext:
+    """Проверка сертификата сервера и, если заданы, клиентский сертификат Routing (mTLS).
+
+    Проверка TLS не отключается никакой настройкой.
+    """
+    if bool(settings.tls_cert_file) != bool(settings.tls_key_file):
+        raise ValueError("TLS_CERT_FILE and TLS_KEY_FILE must be set together")
+    if not settings.tls_ca_file and not settings.tls_cert_file:
+        return True
+    context = ssl.create_default_context(cafile=settings.tls_ca_file or None)
+    if settings.tls_cert_file:
+        context.load_cert_chain(settings.tls_cert_file, settings.tls_key_file)
+    return context
+
+
 def _http_options(settings: RoutingSettings, timeout_seconds: float) -> dict[str, Any]:
     return {
         "timeout_seconds": timeout_seconds,
         "connect_timeout_seconds": settings.timeouts.connect,
-        "verify": settings.tls_ca_file or True,
+        "verify": tls_verify(settings),
     }
 
 
@@ -62,6 +78,8 @@ def build_ml_client(settings: RoutingSettings) -> MLClientProtocol:
         return HttpMLClient(
             settings.ml_base_url,
             settings.ml_service_token,
+            rag_timeout_seconds=settings.timeouts.rag,
+            compress_timeout_seconds=settings.timeouts.compression,
             **_http_options(settings, max(settings.timeouts.rag, settings.timeouts.compression)),
         )
     if mode == "mock":
@@ -79,6 +97,8 @@ def build_dlp_client(settings: RoutingSettings) -> DLPClientProtocol:
         return HttpDLPClient(
             settings.dlp_base_url,
             settings.dlp_service_token,
+            mask_timeout_seconds=settings.timeouts.mask,
+            restore_timeout_seconds=settings.timeouts.restore,
             **_http_options(settings, max(settings.timeouts.mask, settings.timeouts.restore)),
         )
     if mode == "interop":

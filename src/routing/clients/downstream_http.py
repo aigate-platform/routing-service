@@ -5,11 +5,16 @@
 - 0 автоматических повторов, `follow_redirects=False`, `trust_env=False`;
 - обязательный `X-Trace-Id`; для операций в рамках генерации — `X-Request-Id` + `X-Execution-Id`;
 - ошибки HTTP -> `ClientHttpError` (code/message из тела `Error`), сеть -> `ClientTransportError`;
-- тексты запросов/ответов не логируются (могут содержать PII до маскирования).
+- тексты запросов/ответов не логируются (могут содержать PII до маскирования);
+- таймаут операции ограничивает весь запрос целиком, а не паузу между байтами; Mask не дольше дедлайна.
 """
 
 from __future__ import annotations
 
+import asyncio
+import ssl
+from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any, TypeVar
 
 import httpx
@@ -55,9 +60,10 @@ class _HttpServiceClient:
         *,
         timeout_seconds: float = 10.0,
         connect_timeout_seconds: float = 3.0,
-        verify: bool | str = True,
+        verify: bool | str | ssl.SSLContext = True,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        self._timeout = timeout_seconds
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {service_token}"} if service_token else {},
@@ -80,6 +86,7 @@ class _HttpServiceClient:
         request_id: str | None = None,
         execution_id: str | None = None,
         body: BaseModel | None = None,
+        timeout_seconds: float | None = None,
     ) -> httpx.Response:
         headers: dict[str, str] = {"X-Trace-Id": trace_id}
         if request_id is not None:
@@ -88,8 +95,12 @@ class _HttpServiceClient:
             headers["X-Execution-Id"] = execution_id
 
         json_payload: Any = body.model_dump(mode="json", exclude_none=True) if body is not None else None
+        total = self._timeout if timeout_seconds is None else timeout_seconds
         try:
-            resp = await self._client.request(method, path, headers=headers, json=json_payload)
+            async with asyncio.timeout(total):
+                resp = await self._client.request(method, path, headers=headers, json=json_payload)
+        except TimeoutError as exc:
+            raise ClientTransportError(self.service_name, "timeout", is_timeout=True) from exc
         except httpx.ConnectError as exc:
             raise ClientTransportError(self.service_name, "connect_error", definitely_not_sent=True) from exc
         except httpx.TimeoutException as exc:
@@ -121,13 +132,13 @@ class _HttpServiceClient:
         """Строгий разбор ответа: лишние/неверные поля = нарушение контракта, а не тихое принятие."""
         try:
             return model.model_validate(resp.json())
-        except ValueError as exc:  # json.JSONDecodeError и pydantic.ValidationError
+        except ValueError:  # json.JSONDecodeError и pydantic.ValidationError
             raise ClientHttpError(
                 self.service_name,
                 resp.status_code,
                 "CONTRACT_VIOLATION",
                 f"{self.service_name} response does not match {model.__name__}",
-            ) from exc
+            ) from None  # текст ошибки pydantic содержит значения полей, в трассировку он попасть не должен
 
 
 class HttpFileClient(_HttpServiceClient, FileClientProtocol):
@@ -187,6 +198,20 @@ class HttpMLClient(_HttpServiceClient, MLClientProtocol):
 
     service_name = "ml"
 
+    def __init__(
+        self,
+        base_url: str,
+        service_token: str = "",
+        *,
+        rag_timeout_seconds: float = 15.0,
+        compress_timeout_seconds: float = 30.0,
+        **options: Any,
+    ) -> None:
+        options.setdefault("timeout_seconds", max(rag_timeout_seconds, compress_timeout_seconds))
+        super().__init__(base_url, service_token, **options)
+        self._rag_timeout = rag_timeout_seconds
+        self._compress_timeout = compress_timeout_seconds
+
     async def rag_search(
         self, body: RagSearchRequest, *, request_id: str, execution_id: str, trace_id: str
     ) -> RagSearchResponse:
@@ -197,6 +222,7 @@ class HttpMLClient(_HttpServiceClient, MLClientProtocol):
             request_id=request_id,
             execution_id=execution_id,
             body=body,
+            timeout_seconds=self._rag_timeout,
         )
         return self._parse(resp, RagSearchResponse)
 
@@ -210,6 +236,7 @@ class HttpMLClient(_HttpServiceClient, MLClientProtocol):
             request_id=request_id,
             execution_id=execution_id,
             body=body,
+            timeout_seconds=self._compress_timeout,
         )
         return self._parse(resp, CompressResponse)
 
@@ -219,10 +246,37 @@ class HttpDLPClient(_HttpServiceClient, DLPClientProtocol):
 
     service_name = "dlp"
 
+    def __init__(
+        self,
+        base_url: str,
+        service_token: str = "",
+        *,
+        mask_timeout_seconds: float = 10.0,
+        restore_timeout_seconds: float = 10.0,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        **options: Any,
+    ) -> None:
+        options.setdefault("timeout_seconds", max(mask_timeout_seconds, restore_timeout_seconds))
+        super().__init__(base_url, service_token, **options)
+        self._mask_timeout = mask_timeout_seconds
+        self._restore_timeout = restore_timeout_seconds
+        self._now = now
+
     async def mask(self, body: MaskRequest, *, trace_id: str) -> MaskResultDTO:
-        resp = await self._send("POST", "/internal/v1/dlp/mask", trace_id=trace_id, body=body)
+        budget = min(self._mask_timeout, (body.deadline_at - self._now()).total_seconds())
+        if budget <= 0:
+            raise ClientTransportError(self.service_name, "timeout", definitely_not_sent=True, is_timeout=True)
+        resp = await self._send(
+            "POST", "/internal/v1/dlp/mask", trace_id=trace_id, body=body, timeout_seconds=budget
+        )
         return self._parse(resp, MaskResultDTO)
 
     async def restore(self, body: RestoreRequest, *, trace_id: str) -> RestoreResultDTO:
-        resp = await self._send("POST", "/internal/v1/dlp/restore", trace_id=trace_id, body=body)
+        resp = await self._send(
+            "POST",
+            "/internal/v1/dlp/restore",
+            trace_id=trace_id,
+            body=body,
+            timeout_seconds=self._restore_timeout,
+        )
         return self._parse(resp, RestoreResultDTO)

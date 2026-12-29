@@ -65,6 +65,7 @@ src/routing/
   main.py                           — точка запуска сервиса и воркера
 demo/run_demo.py                    — демонстрационный прогон всех 7 сценариев на моках
 demo/run_demo_week2.py              — демо второй недели: контекст, сжатие, Mask/Restore, Interop
+scripts/smoke_integration.py        — проверка настоящих File, ML, DLP (docs/INTEGRATION_WEEK3.md)
 tests/
   contract/test_dto_contracts.py    — проверка DTO по официальным OpenAPI YAML и common-dto-cases.json
   unit/test_state_machine.py        — тесты переходов машины состояний и дедлайнов

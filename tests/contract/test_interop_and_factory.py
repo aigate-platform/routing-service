@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import ssl
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
 from routing.clients import HttpDLPClient, HttpFileClient, HttpMLClient, StubDLPClient, StubFileClient
-from routing.clients.factory import build_dlp_client, build_file_client, build_ml_client
+from routing.clients.factory import build_dlp_client, build_file_client, build_ml_client, tls_verify
 from routing.clients.interfaces import ClientHttpError, ClientTransportError
 from routing.config.settings import RoutingSettings, load_settings
 from routing.contracts.dto import FragmentDTO, MaskRequest, RestoreRequest
@@ -149,3 +150,18 @@ def test_factory_interop_is_explicit_and_never_falls_back() -> None:
     for bad in ({"dlp_mode": "interop", "dlp_base_url": "http://d"}, {"dlp_mode": "native"}, {"dlp_mode": "oops"}):
         with pytest.raises(ValueError):
             build_dlp_client(RoutingSettings(**bad))
+
+
+def test_tls_verification_is_always_on() -> None:
+    assert tls_verify(RoutingSettings()) is True
+    for half in ({"tls_cert_file": "c.pem"}, {"tls_key_file": "k.pem"}):
+        with pytest.raises(ValueError):
+            tls_verify(RoutingSettings(**half))
+
+
+def test_client_certificate_is_loaded_for_mtls(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded: list[tuple[str, str]] = []
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", lambda self, cert, key: loaded.append((cert, key)))
+    context = tls_verify(RoutingSettings(tls_cert_file="c.pem", tls_key_file="k.pem"))
+    assert isinstance(context, ssl.SSLContext) and loaded == [("c.pem", "k.pem")]
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname

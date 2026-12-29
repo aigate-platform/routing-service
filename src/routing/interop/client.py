@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import ssl
 from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -87,7 +88,7 @@ class InteropDLPClient(_HttpServiceClient, DLPClientProtocol):
         *,
         timeout_seconds: float = 10.0,
         connect_timeout_seconds: float = 3.0,
-        verify: bool | str = True,
+        verify: bool | str | ssl.SSLContext = True,
         transport: httpx.AsyncBaseTransport | None = None,
         total_timeout_seconds: float = 30.0,
         poll_interval_seconds: float = 0.5,

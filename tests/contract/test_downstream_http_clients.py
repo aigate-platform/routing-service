@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import traceback
 from datetime import datetime, timezone
 
 import httpx
@@ -42,6 +44,7 @@ from routing.contracts.dto import (
 )
 
 SCOPE = ScopeDTO(kind=ScopeKind.PERSONAL, chat_id="chat-1")
+NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 DEADLINE = datetime(2026, 12, 20, 12, 10, tzinfo=timezone.utc)
 IDS = {"request_id": "req-1", "execution_id": "exe-1", "trace_id": "tr-1"}
 
@@ -195,7 +198,7 @@ def _mask_result(**overrides) -> MaskResultDTO:  # type: ignore[no-untyped-def]
 async def test_dlp_mask_and_restore_paths_bodies_and_headers() -> None:
     restore = {"request_id": "req-1", "check_id": "chk-1", "text": "Пишите на a@b.ru", "restored_count": 1, "incomplete": False}
     rec = Recorder(_json(200, _mask_result()), _json(200, restore))
-    client = HttpDLPClient("http://dlp.test", "svc-token", transport=rec.transport)
+    client = HttpDLPClient("http://dlp.test", "svc-token", transport=rec.transport, now=lambda: NOW)
     masked = await client.mask(
         MaskRequest(request_id="req-1", check_id="chk-1", fragments=[FragmentDTO(id="q-1", text="Пишите на a@b.ru")], deadline_at=DEADLINE),
         trace_id="tr-1",
@@ -216,7 +219,7 @@ async def test_dlp_response_with_extra_field_is_contract_violation() -> None:
     payload = _mask_result().model_dump(mode="json")
     payload["map"] = {"<EMAIL_1>": "a@b.ru"}
     rec = Recorder(httpx.Response(200, json=payload))
-    client = HttpDLPClient("http://dlp.test", transport=rec.transport)
+    client = HttpDLPClient("http://dlp.test", transport=rec.transport, now=lambda: NOW)
     with pytest.raises(ClientHttpError) as err:
         await client.mask(MaskRequest(request_id="req-1", check_id="chk-1", fragments=[FragmentDTO(id="q-1", text="x")], deadline_at=DEADLINE), trace_id="tr-1")
     assert err.value.code == "CONTRACT_VIOLATION"
@@ -226,7 +229,7 @@ async def test_dlp_response_with_extra_field_is_contract_violation() -> None:
 async def test_transport_errors_are_classified_and_never_retried() -> None:
     req = httpx.Request("POST", "http://dlp.test/internal/v1/dlp/mask")
     rec = Recorder(httpx.ConnectError("refused", request=req), httpx.ReadTimeout("slow", request=req), httpx.Response(503, text="down"))
-    client = HttpDLPClient("http://dlp.test", "svc-token", transport=rec.transport)
+    client = HttpDLPClient("http://dlp.test", "svc-token", transport=rec.transport, now=lambda: NOW)
     body = MaskRequest(request_id="req-1", check_id="chk-1", fragments=[FragmentDTO(id="q-1", text="x")], deadline_at=DEADLINE)
 
     with pytest.raises(ClientTransportError) as e1:
@@ -239,3 +242,43 @@ async def test_transport_errors_are_classified_and_never_retried() -> None:
         await client.mask(body, trace_id="tr-1")
     assert (e3.value.status_code, e3.value.code) == (503, "HTTP_503")  # тело не JSON — код по статусу
     assert len(rec.requests) == 3  # ровно по одному запросу на вызов, без повторов
+
+
+# --- таймауты и утечки ----------------------------------------------------------------------
+
+
+async def test_mask_after_deadline_sends_nothing() -> None:
+    rec = Recorder()
+    dlp = HttpDLPClient("http://dlp.test", transport=httpx.MockTransport(rec), now=lambda: DEADLINE)
+    with pytest.raises(ClientTransportError) as err:
+        await dlp.mask(
+            MaskRequest(request_id="r", check_id="c", fragments=[FragmentDTO(id="f", text="x")], deadline_at=DEADLINE),
+            trace_id="tr-1",
+        )
+    assert err.value.is_timeout and err.value.definitely_not_sent and rec.requests == []
+
+
+async def test_each_ml_operation_has_its_own_total_timeout() -> None:
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.2)
+        return httpx.Response(200, json={"fragments": [{"id": "f", "text": "x"}]})
+
+    ml = HttpMLClient(
+        "http://ml.test", rag_timeout_seconds=0.02, compress_timeout_seconds=5, transport=httpx.MockTransport(slow)
+    )
+    with pytest.raises(ClientTransportError) as err:
+        await ml.rag_search(RagSearchRequest(query="q", scope=SCOPE, max_fragments=1, max_tokens=10), **IDS)
+    assert err.value.is_timeout
+    config = CompressionConfigDTO(enabled=True, mode=CompressionMode.GENTLE)
+    res = await ml.compress(CompressRequest(fragments=[FragmentDTO(id="f", text="x")], config=config), **IDS)
+    assert res.fragments[0].text == "x"
+
+
+async def test_contract_violation_traceback_has_no_response_text() -> None:
+    rec = Recorder(httpx.Response(200, json={"fragments": [{"id": "f", "text": 5, "secret": "ivan@example.com"}]}))
+    ml = HttpMLClient("http://ml.test", transport=httpx.MockTransport(rec))
+    config = CompressionConfigDTO(enabled=True, mode=CompressionMode.GENTLE)
+    with pytest.raises(ClientHttpError) as err:
+        await ml.compress(CompressRequest(fragments=[FragmentDTO(id="f", text="x")], config=config), **IDS)
+    assert err.value.code == "CONTRACT_VIOLATION"
+    assert "ivan@example.com" not in "".join(traceback.format_exception(err.value))
